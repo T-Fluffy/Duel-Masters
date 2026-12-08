@@ -76,6 +76,9 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     public async Task<MatchInfo> HostMatch(string yourName, Guid? deckId = null, bool vsAi = false)
     {
+        if (!await IsDeckOwnedByCallerAsync(deckId))
+            throw new HubException("You can only use a saved deck that belongs to your account.");
+
         var code = GenerateUniqueCode();
         var room = new MatchRoom(code, Context.ConnectionId, string.IsNullOrWhiteSpace(yourName) ? "Player 1" : yourName, deckId, LoadDeckById);
         room.SetSideUser(DuelSide.Player1, CurrentUserIdOrNull());
@@ -110,6 +113,18 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         if (!ActiveMatches.TryGetValue(code, out var room))
         {
             await Clients.Caller.ReceiveActionError("No match found with that code.");
+            return null;
+        }
+
+        if (!await IsDeckOwnedByCallerAsync(deckId))
+        {
+            await Clients.Caller.ReceiveActionError("You can only use a saved deck that belongs to your account.");
+            return null;
+        }
+        var callerUserId = CurrentUserIdOrNull();
+        if (callerUserId.HasValue && room.SideUser(DuelSide.Player1) == callerUserId)
+        {
+            await Clients.Caller.ReceiveActionError("You cannot join your own match with the same account.");
             return null;
         }
 
@@ -876,6 +891,20 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         return ok ? cards : null;
     }
 
+    private async Task<bool> IsDeckOwnedByCallerAsync(Guid? deckId)
+    {
+        if (!deckId.HasValue)
+            return true;
+
+        var userId = CurrentUserIdOrNull();
+        if (!userId.HasValue)
+            return false;
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        return await db.Decks.AnyAsync(d => d.Id == deckId.Value && d.UserId == userId.Value);
+    }
+
     private async Task RunGameAction(Action<DuelGame> action)
     {
         var mySide = ResolveSide(out var room);
@@ -1022,7 +1051,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         // sides resolved to a saved-deck owner. Vs-AI and deck-less sides keep
         // their DuelResult history rows but no rating change.
         if (owners.TryGetValue(DuelSide.Player1, out var p1Id)
-            && owners.TryGetValue(DuelSide.Player2, out var p2Id))
+            && owners.TryGetValue(DuelSide.Player2, out var p2Id)
+            && p1Id != p2Id)
         {
             var profiles = await db.PlayerProfiles
                 .Where(p => p.UserId == p1Id || p.UserId == p2Id)
@@ -1088,7 +1118,9 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         record.JoinerUserId = joinerUserId;
         record.JoinerName = joinerName;
         record.JoinerDeckId = joinerDeckId;
-        record.IsRanked = record.HostUserId.HasValue && joinerUserId.HasValue;
+        record.IsRanked = record.HostUserId.HasValue
+            && joinerUserId.HasValue
+            && record.HostUserId != joinerUserId;
         await db.SaveChangesAsync();
     }
 

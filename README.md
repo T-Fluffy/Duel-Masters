@@ -144,10 +144,10 @@ to `main` and on pull requests:
   and fails if the committed `mapping.json` / `cards.json` carried a stale
   generation (run those two scripts locally and commit the output).
 - **api-tests** — boots a throwaway Postgres service and runs the API
-  integration suite (`tests/DuelMasters.Server.Tests`, 11 facts over a
-  per-class hermetic database): auth contract incl. nickname/email uniqueness,
-  profile CRUD + privacy shape, stats, ranking endpoints, and rate-limit
-  behavior.
+  integration suite (`tests/DuelMasters.Server.Tests`, 15 facts over
+  per-class hermetic databases): auth contract incl. nickname/email uniqueness,
+  profile CRUD + privacy shape, stats, ranking endpoints, rate-limit behavior,
+  and concurrent uniqueness conflicts.
 - **e2e** — boots the dockerized backend (Postgres + Redis + server), waits for
   the server's `GET /health` liveness endpoint, and runs the headless online
   harness (`dotnet run --project tests/DuelE2E`) covering human-vs-human,

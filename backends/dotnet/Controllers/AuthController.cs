@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 using DuelMasters.Server.Data;
 using DuelMasters.Server.Models;
 using DuelMasters.Server.Services;
@@ -63,7 +64,16 @@ public class AuthController : ControllerBase
         };
         _db.Users.Add(user);
         _db.PlayerProfiles.Add(new PlayerProfile { UserId = user.Id, Nickname = nickname });
-        await _db.SaveChangesAsync();
+        try
+        {
+            await _db.SaveChangesAsync();
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // Pre-checks improve the common response; the unique indexes are
+            // authoritative under concurrent registrations.
+            return Conflict(new { error = "Username, email, or nickname is already taken." });
+        }
 
         _logger.LogInformation("Registered user {Username}", user.Username);
         return Ok(new AuthResponse(user.Id, user.Username, _tokens.Create(user.Username, user.Id)));
@@ -86,6 +96,9 @@ public class AuthController : ControllerBase
             password, salt, 100_000, HashAlgorithmName.SHA256, 32);
         return $"{Convert.ToBase64String(salt)}.{Convert.ToBase64String(hash)}";
     }
+
+    private static bool IsUniqueViolation(DbUpdateException ex) =>
+        ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation };
 
     private static bool VerifyPassword(string password, string stored)
     {

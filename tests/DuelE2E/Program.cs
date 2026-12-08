@@ -132,7 +132,12 @@ internal static class Program
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
             var hostDeckId = await CreateDeckAsync(http, "E2E Host", HostDeck);
-            var joinerDeckId = await CreateDeckAsync(http, "E2E Joiner", JoinerDeck);
+            var joinerUser = "e2e_join_" + Guid.NewGuid().ToString("N")[..10];
+            await RegisterAsync(http, joinerUser);
+            var joinerToken = await LoginAsync(http, joinerUser);
+            var joinerHttp = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+            joinerHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", joinerToken);
+            var joinerDeckId = await CreateDeckAsync(joinerHttp, "E2E Joiner", JoinerDeck);
             Info($"decks created: host={hostDeckId} joiner={joinerDeckId}");
             if (hostDeckId == Guid.Empty || joinerDeckId == Guid.Empty)
             {
@@ -151,7 +156,7 @@ internal static class Program
                 var attemptStart = Failures.Count;
                 if (attempt > 1)
                     Info($"two-player scenario retry #{attempt}: fresh random match to exercise both decision abilities...");
-                await RunTwoPlayerScenarioAsync(http, hostDeckId, joinerDeckId, token);
+                await RunTwoPlayerScenarioAsync(http, hostDeckId, token, joinerDeckId, joinerToken);
                 if (Failures.Count == attemptStart)
                 {
                     scenarioOk = true;
@@ -189,11 +194,11 @@ internal static class Program
     /// Any passed-flag, redaction, foreign-card, turn-progression, or decision
     /// round-trip defect is recorded via <see cref="Failure"/>.
     /// </summary>
-    private static async Task RunTwoPlayerScenarioAsync(HttpClient http, Guid hostDeckId, Guid joinerDeckId, string token)
+    private static async Task RunTwoPlayerScenarioAsync(HttpClient http, Guid hostDeckId, string hostToken, Guid joinerDeckId, string joinerToken)
     {
         // --- connections ---
-        var host = new Bot { Name = "E2E_Host", Conn = NewConnection(token), HasDecisionTargets = true, CraftedDeck = HostDeck };
-        var joiner = new Bot { Name = "E2E_Joiner", Conn = NewConnection(token), CraftedDeck = JoinerDeck };
+        var host = new Bot { Name = "E2E_Host", Conn = NewConnection(hostToken), HasDecisionTargets = true, CraftedDeck = HostDeck };
+        var joiner = new Bot { Name = "E2E_Joiner", Conn = NewConnection(joinerToken), CraftedDeck = JoinerDeck };
         Wire(host);
         Wire(joiner);
 
@@ -379,24 +384,61 @@ internal static class Program
     /// </summary>
     private static async Task RunSurrenderScenarioAsync(HttpClient http)
     {
-        var user = "e2e_sur_" + Guid.NewGuid().ToString("N")[..10];
-        Info($"registering surrender user {user}");
-        await RegisterAsync(http, user);
-        var token = await LoginAsync(http, user);
-        var auth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
-        auth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        var deckId = await CreateDeckAsync(auth, "E2E Surrender", JoinerDeck);
+        var hostUser = "e2e_sur_h_" + Guid.NewGuid().ToString("N")[..8];
+        var joinerUser = "e2e_sur_j_" + Guid.NewGuid().ToString("N")[..8];
+        Info($"registering surrender users {hostUser} and {joinerUser}");
+        await RegisterAsync(http, hostUser);
+        await RegisterAsync(http, joinerUser);
+        var hostToken = await LoginAsync(http, hostUser);
+        var joinerToken = await LoginAsync(http, joinerUser);
+        var hostAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        hostAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
+        var joinerAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        joinerAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", joinerToken);
+        var hostDeckId = await CreateDeckAsync(hostAuth, "E2E Surrender Host", HostDeck);
+        var joinerDeckId = await CreateDeckAsync(joinerAuth, "E2E Surrender Joiner", JoinerDeck);
 
-        var host = new Bot { Name = "E2E_SurHost", Conn = NewConnection(token), CraftedDeck = JoinerDeck };
-        var joiner = new Bot { Name = "E2E_SurJoiner", Conn = NewConnection(token), CraftedDeck = JoinerDeck };
+        var host = new Bot { Name = "E2E_SurHost", Conn = NewConnection(hostToken), CraftedDeck = HostDeck };
+        var joiner = new Bot { Name = "E2E_SurJoiner", Conn = NewConnection(joinerToken), CraftedDeck = JoinerDeck };
         Wire(host);
         Wire(joiner);
         await host.Conn.StartAsync();
         await joiner.Conn.StartAsync();
 
-        var hostInfo = await host.Conn.InvokeAsync<MatchInfo>(DuelContract.Hub.HostMatch, "E2E sur host", deckId, false);
+        // A caller cannot start a match with someone else's saved deck.
+        var wrongDeckRejected = false;
+        try
+        {
+            await host.Conn.InvokeAsync<MatchInfo>(DuelContract.Hub.HostMatch, "E2E invalid host", joinerDeckId, false);
+        }
+        catch (Exception ex) when (ex.ToString().Contains("belongs to your account", StringComparison.OrdinalIgnoreCase))
+        {
+            wrongDeckRejected = true;
+        }
+        if (!wrongDeckRejected)
+            Failure("host was allowed to use another account's saved deck");
+
+        var hostInfo = await host.Conn.InvokeAsync<MatchInfo>(DuelContract.Hub.HostMatch, "E2E sur host", hostDeckId, false);
         host.Side = hostInfo.YourSide;
-        var joinInfo = await joiner.Conn.InvokeAsync<MatchInfo>(DuelContract.Hub.JoinMatch, hostInfo.MatchCode, "E2E sur joiner", deckId);
+
+        // Same-account second connections must not create self-ranked matches.
+        var duplicate = new Bot { Name = "E2E_SurDuplicate", Conn = NewConnection(hostToken) };
+        Wire(duplicate);
+        await duplicate.Conn.StartAsync();
+        var selfJoin = await duplicate.Conn.InvokeAsync<MatchInfo?>(DuelContract.Hub.JoinMatch,
+            hostInfo.MatchCode, "E2E duplicate", hostDeckId);
+        if (selfJoin is not null || !duplicate.Errors.Any(e => e.Contains("same account", StringComparison.OrdinalIgnoreCase)))
+            Failure("same account was allowed to occupy both ranked seats");
+        await duplicate.Conn.StopAsync();
+
+        // A different user also cannot join while borrowing the host's deck.
+        var wrongDeckJoin = await joiner.Conn.InvokeAsync<MatchInfo?>(DuelContract.Hub.JoinMatch,
+            hostInfo.MatchCode, "E2E wrong deck", hostDeckId);
+        if (wrongDeckJoin is not null || !joiner.Errors.Any(e => e.Contains("belongs to your account", StringComparison.OrdinalIgnoreCase)))
+            Failure("joiner was allowed to use another account's saved deck");
+
+        var joinInfo = await joiner.Conn.InvokeAsync<MatchInfo>(DuelContract.Hub.JoinMatch,
+            hostInfo.MatchCode, "E2E sur joiner", joinerDeckId);
         joiner.Side = joinInfo.YourSide;
         if (!await WaitForStateAsync(host, 10) || !await WaitForStateAsync(joiner, 10))
         {
@@ -639,17 +681,22 @@ internal static class Program
     /// </summary>
     private static async Task RunReconnectScenarioAsync(HttpClient http)
     {
-        var user = "e2e_rec_" + Guid.NewGuid().ToString("N")[..10];
-        Info($"registering reconnect user {user}");
-        await RegisterAsync(http, user);
-        var token = await LoginAsync(http, user);
+        var hostUser = "e2e_rec_h_" + Guid.NewGuid().ToString("N")[..8];
+        var joinerUser = "e2e_rec_j_" + Guid.NewGuid().ToString("N")[..8];
+        Info($"registering reconnect users {hostUser} and {joinerUser}");
+        await RegisterAsync(http, hostUser);
+        await RegisterAsync(http, joinerUser);
+        var hostToken = await LoginAsync(http, hostUser);
+        var joinerToken = await LoginAsync(http, joinerUser);
         var auth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
-        auth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        auth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
+        var joinerAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        joinerAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", joinerToken);
         var hostDeckId = await CreateDeckAsync(auth, "E2E Rec Host", HostDeck);
-        var joinerDeckId = await CreateDeckAsync(auth, "E2E Rec Joiner", JoinerDeck);
+        var joinerDeckId = await CreateDeckAsync(joinerAuth, "E2E Rec Joiner", JoinerDeck);
 
-        var host = new Bot { Name = "E2E_RecHost", Conn = NewConnection(token), HasDecisionTargets = true, CraftedDeck = HostDeck };
-        var joiner = new Bot { Name = "E2E_RecJoiner", Conn = NewConnection(token), CraftedDeck = JoinerDeck };
+        var host = new Bot { Name = "E2E_RecHost", Conn = NewConnection(hostToken), HasDecisionTargets = true, CraftedDeck = HostDeck };
+        var joiner = new Bot { Name = "E2E_RecJoiner", Conn = NewConnection(joinerToken), CraftedDeck = JoinerDeck };
         Wire(host);
         Wire(joiner);
         await host.Conn.StartAsync();
@@ -682,7 +729,7 @@ internal static class Program
         await Task.Delay(1000);
 
         // A completely fresh connection (no automatic-reconnect resume) reclaims the seat.
-        joiner.Conn = NewConnection(token);
+        joiner.Conn = NewConnection(joinerToken);
         Wire(joiner);
         await joiner.Conn.StartAsync();
         Info("joiner reconnected on a fresh connection; calling RejoinMatch...");

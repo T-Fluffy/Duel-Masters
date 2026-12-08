@@ -364,3 +364,73 @@ public sealed class RateLimitTests : IClassFixture<ApiFactory>
         Assert.All(codes, c => Assert.True(c == HttpStatusCode.OK || c == HttpStatusCode.TooManyRequests, c.ToString()));
     }
 }
+
+public sealed class UniqueRaceTests : IClassFixture<ApiFactory>
+{
+    private readonly ApiFactory _fx;
+
+    public UniqueRaceTests(ApiFactory fx)
+    {
+        _fx = fx;
+    }
+
+    [Fact]
+    public async Task ConcurrentRegistrationWithSameNickname_ReturnsOneOkAndOneConflict()
+    {
+        var nick = "Race" + Guid.NewGuid().ToString("N")[..8];
+        async Task<HttpStatusCode> Register(string suffix)
+        {
+            var user = "race_" + suffix + "_" + Guid.NewGuid().ToString("N")[..6];
+            var response = await _fx.Client.PostAsJsonAsync("/api/auth/register", new
+            {
+                username = user,
+                email = user + "@t.local",
+                password = "TestPass123!",
+                nickname = nick,
+            });
+            return response.StatusCode;
+        }
+
+        var statuses = await Task.WhenAll(Register("a"), Register("b"));
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.OK));
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.Conflict));
+    }
+
+    [Fact]
+    public async Task ConcurrentProfileUpdateWithSameNickname_ReturnsOneOkAndOneConflict()
+    {
+        var first = await Register("raceprofile_a");
+        var second = await Register("raceprofile_b");
+        var nickname = "ProfileRace" + Guid.NewGuid().ToString("N")[..8];
+
+        async Task<HttpStatusCode> Update(string token)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Put, "/api/profile")
+            {
+                Content = JsonContent.Create(new { nickname }),
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            return (await _fx.Client.SendAsync(request)).StatusCode;
+        }
+
+        var statuses = await Task.WhenAll(Update(first.Token), Update(second.Token));
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.OK));
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.Conflict));
+    }
+
+    private async Task<(Guid Id, string Token)> Register(string prefix)
+    {
+        var username = prefix + "_" + Guid.NewGuid().ToString("N")[..8];
+        using var response = await _fx.Client.PostAsJsonAsync("/api/auth/register", new
+        {
+            username,
+            email = username + "@t.local",
+            password = "TestPass123!",
+            nickname = "Base" + Guid.NewGuid().ToString("N")[..8],
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = await response.Content.ReadFromJsonAsync<JsonDocument>();
+        return (document!.RootElement.GetProperty("id").GetGuid(),
+            document.RootElement.GetProperty("token").GetString()!);
+    }
+}

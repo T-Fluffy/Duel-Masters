@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using DuelMasters.Server.Data;
 using DuelMasters.Server.Models;
 
@@ -117,7 +118,16 @@ public class ProfileController : ControllerBase
         profile.DateOfBirth = dob;
         profile.Bio = bio;
         profile.UpdatedAtUtc = DateTime.UtcNow;
-        await _db.SaveChangesAsync();
+        try
+        {
+            await _db.SaveChangesAsync();
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException
+               { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            // The pre-check is friendly UX; the unique index wins races.
+            return Conflict(new { error = "That nickname is already taken." });
+        }
         return Ok(ToResponse(profile));
     }
 
