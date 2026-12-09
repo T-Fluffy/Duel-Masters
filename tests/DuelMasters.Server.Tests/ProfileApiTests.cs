@@ -279,6 +279,8 @@ public sealed class ProfileApiTests : IClassFixture<ApiFactory>
         Assert.Equal(HttpStatusCode.OK, r.StatusCode);
         using var doc = await AsJson(r);
         Assert.Equal(0, doc.RootElement.GetProperty("total").GetInt32());
+        Assert.True(doc.RootElement.TryGetProperty("recent", out var recent));
+        Assert.Equal(JsonValueKind.Array, recent.ValueKind);
     }
 
     [Fact]

@@ -324,6 +324,14 @@ internal static class Program
         Info($"loop ended: gameOver={gameOverReported}, host turns={host.MaxTurnSeen} joiner turns={joiner.MaxTurnSeen}");
         if (!gameOverReported)
             Info("match did not finish within the loop (acceptable if flow was verified)");
+        else
+        {
+            var resultCount = await CountRecentResultsForMatchAsync(http, hostInfo.MatchCode);
+            if (resultCount != 1)
+                Failure($"match result should be persisted exactly once for round {hostInfo.MatchCode} (recent count={resultCount})");
+            else
+                Info($"result persisted exactly once for round {hostInfo.MatchCode}");
+        }
 
         // --- assertions ---
         if (host.Errors.Count > 0 || joiner.Errors.Count > 0)
@@ -878,6 +886,9 @@ internal static class Program
             Failure("rematch test: the vs-AI game never ended within the window - cannot exercise a restart");
             return;
         }
+        var firstRoundResultCount = await CountRecentResultsForMatchAsync(auth, hostInfo.MatchCode);
+        if (firstRoundResultCount != 1)
+            Failure($"first rematch-room round result count expected 1, got {firstRoundResultCount}");
 
         var genBeforeRematch = host.LastStateGen;
         var restarted = await host.Conn.InvokeAsync<bool>(DuelContract.Hub.RequestRematch);
@@ -911,6 +922,18 @@ internal static class Program
             Failure("rematch: a mid-game second request unexpectedly restarted the match");
         else
             Info("rematch mid-game refusal verified (returned false)");
+
+        // Finish the second round by surrendering, then verify the same room
+        // code now has two distinct persisted round results.
+        await host.Conn.InvokeAsync(DuelContract.Hub.Surrender);
+        var secondRoundDeadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < secondRoundDeadline && host.Latest is not { IsGameOver: true })
+            await Task.Delay(100);
+        var roundResultCount = await CountRecentResultsForMatchAsync(auth, hostInfo.MatchCode);
+        if (roundResultCount != 2)
+            Failure($"two rematch rounds should have two results for room {hostInfo.MatchCode} (count={roundResultCount})");
+        else
+            Info($"rematch rounds persisted separately under room {hostInfo.MatchCode}");
     }
 
     private static string ResolveCardsJsonPath()
@@ -1372,6 +1395,22 @@ internal static class Program
         if (!resp.IsSuccessStatusCode) throw new InvalidOperationException($"login {resp.StatusCode}: {txt}");
         using var doc = JsonDocument.Parse(txt);
         return doc.RootElement.GetProperty("token").GetString()!;
+    }
+
+    private static async Task<int> CountRecentResultsForMatchAsync(HttpClient http, string matchCode)
+    {
+        var response = await http.GetAsync("/api/profile/stats");
+        var body = await response.Content.ReadAsStringAsync();
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"profile stats {response.StatusCode}: {body}");
+        using var doc = JsonDocument.Parse(body);
+        if (!doc.RootElement.TryGetProperty("recent", out var recent)
+            || recent.ValueKind != JsonValueKind.Array)
+            return 0;
+        return recent.EnumerateArray().Count(r =>
+            r.TryGetProperty("matchCode", out var code)
+            && code.ValueKind == JsonValueKind.String
+            && string.Equals(code.GetString(), matchCode, StringComparison.Ordinal));
     }
 
     private static async Task<Guid> CreateDeckAsync(HttpClient http, string name, Dictionary<string, List<string>> deck)

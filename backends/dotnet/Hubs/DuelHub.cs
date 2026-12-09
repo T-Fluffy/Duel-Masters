@@ -10,6 +10,7 @@ using DuelMasters.Server.Data;
 using DuelMasters.Server.Services;
 using DuelResult = DuelMasters.Server.Models.DuelResult;
 using MatchRecord = DuelMasters.Server.Models.MatchRecord;
+using MatchRound = DuelMasters.Server.Models.MatchRound;
 using PlayerProfile = DuelMasters.Server.Models.PlayerProfile;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -82,7 +83,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         var code = GenerateUniqueCode();
         var room = new MatchRoom(code, Context.ConnectionId, string.IsNullOrWhiteSpace(yourName) ? "Player 1" : yourName, deckId, LoadDeckById);
         room.SetSideUser(DuelSide.Player1, CurrentUserIdOrNull());
-        await OpenMatchRecordAsync(code, room.SideUser(DuelSide.Player1), room.SideNames[DuelSide.Player1], deckId);
+        await OpenMatchRecordAsync(room);
         ActiveMatches[code] = room;
         await Groups.AddToGroupAsync(Context.ConnectionId, Group(code));
 
@@ -93,6 +94,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             // match-joined broadcast and the bot drive in BroadcastState.
             room.TryAddBot("AI (Standard)");
             room.SetSideUser(DuelSide.Player2, null);
+            await FillJoinerAsync(room);
             room.StartGame();
             await BroadcastMatchJoined(room);
             await BroadcastState(room);
@@ -134,7 +136,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return null;
         }
         room.SetSideUser(DuelSide.Player2, CurrentUserIdOrNull());
-        await FillJoinerAsync(code, room.SideUser(DuelSide.Player2), room.SideNames[DuelSide.Player2], deckId);
+        await FillJoinerAsync(room);
 
         room.StartGame();
 
@@ -239,6 +241,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         }
         if (restarted)
         {
+            await OpenNextRoundAsync(room);
             await BroadcastState(room);
             await MaybeAnnounceWinner(room);
         }
@@ -956,6 +959,12 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     private async Task BroadcastState(MatchRoom room)
     {
+        // Persist/announce a winner before clients can observe a game-over state;
+        // otherwise the UI can immediately query stats before the result transaction
+        // has committed.
+        if (room.WinnerSide is not null)
+            await MaybeAnnounceWinner(room);
+
         foreach (var side in room.SideConnections.Keys)
         {
             if (room.IsBotSide(side))
@@ -991,33 +1000,48 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         var winner = room.WinnerSide;
         if (winner is null)
             return;
+        if (!await FinalizeRoundOnceAsync(room, winner))
+            return;
+
         foreach (var (side, connectionId) in room.SideConnections)
         {
             if (room.IsBotSide(side))
                 continue;
             await Clients.Client(connectionId).AnnounceWinner(winner);
         }
-        DuelMetrics.MatchesFinished.Add(1,
-            new KeyValuePair<string, object?>("winner_side", winner));
-        await RecordDuelResultsOnceAsync(room, winner);
-        await CloseMatchRecordAsync(room.Code, winner);
         // Keep the room around after a win: the seated players may ask for a rematch
         // or a reconnect away and come back. Finished matches are swept once both
         // human seats disconnect (OnDisconnectedAsync).
     }
 
     /// <summary>
-    /// Persist one <see cref="DuelResult"/> row per deck-owning side, exactly once
-    /// per round. Sides are attributed through their saved deck's owner; bot seats
-    /// and sides without a saved deck are skipped.
+    /// Durably claim and finalize a round in one transaction. The conditional
+    /// database update is the idempotency key across duplicate hub callbacks;
+    /// MatchRoom's flag is only a same-process fast path. Results, counters,
+    /// rating changes, and the round finish are committed or rolled back together.
     /// </summary>
-    private async Task RecordDuelResultsOnceAsync(MatchRoom room, string winnerSide)
+    private async Task<bool> FinalizeRoundOnceAsync(MatchRoom room, string winnerSide)
     {
-        if (!room.TryMarkDuelResultsRecorded())
-            return;
+        if (room.DuelResultsRecordedForRound)
+            return false;
+
         var playedAt = DateTime.UtcNow;
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var claimed = await db.MatchRounds
+            .Where(r => r.Id == room.CurrentRoundId && r.FinishedAtUtc == null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(r => r.FinishedAtUtc, playedAt)
+                .SetProperty(r => r.WinnerSide, winnerSide));
+        if (claimed == 0)
+        {
+            await tx.RollbackAsync();
+            room.MarkDuelResultsRecorded();
+            return false;
+        }
+
         var owners = new Dictionary<string, Guid>();
         foreach (var side in new[] { DuelSide.Player1, DuelSide.Player2 })
         {
@@ -1032,9 +1056,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
                 .SingleOrDefaultAsync();
             if (ownerId == Guid.Empty)
                 continue;
-            // A side is ranked only for its own deck: a seat piloting someone
-            // else's saved deck (or no authenticated seat at all) keeps the
-            // game result but earns no history row and no rating movement.
+            // A side is attributed only to its authenticated seat owner.
             if (room.SideUser(side) is not { } seatUser || seatUser != ownerId)
                 continue;
             owners[side] = ownerId;
@@ -1042,14 +1064,14 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             {
                 UserId = ownerId,
                 MatchCode = room.Code,
+                MatchRoundId = room.CurrentRoundId,
                 Won = string.Equals(side, winnerSide, StringComparison.Ordinal),
                 DeckId = id,
                 PlayedAtUtc = playedAt,
             });
         }
-        // Ranked movement happens only for human-vs-human games where both
-        // sides resolved to a saved-deck owner. Vs-AI and deck-less sides keep
-        // their DuelResult history rows but no rating change.
+
+        var eloDeltas = new List<double>(2);
         if (owners.TryGetValue(DuelSide.Player1, out var p1Id)
             && owners.TryGetValue(DuelSide.Player2, out var p2Id)
             && p1Id != p2Id)
@@ -1078,63 +1100,111 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             var (winnerRating, loserRating) = p1Won
                 ? EloRating.Apply(p1.Rating, p2.Rating)
                 : EloRating.Apply(p2.Rating, p1.Rating);
-            DuelMetrics.EloDelta.Record(Math.Abs(winnerRating - (p1Won ? p1.Rating : p2.Rating)));
-            DuelMetrics.EloDelta.Record(Math.Abs(loserRating - (p1Won ? p2.Rating : p1.Rating)));
+            eloDeltas.Add(Math.Abs(winnerRating - (p1Won ? p1.Rating : p2.Rating)));
+            eloDeltas.Add(Math.Abs(loserRating - (p1Won ? p2.Rating : p1.Rating)));
             if (p1Won) { p1.Rating = winnerRating; p2.Rating = loserRating; }
             else { p2.Rating = winnerRating; p1.Rating = loserRating; }
             p1.UpdatedAtUtc = playedAt;
             p2.UpdatedAtUtc = playedAt;
         }
+
+        var matchRecord = await db.MatchRecords.SingleOrDefaultAsync(m => m.Code == room.Code);
+        if (matchRecord is not null)
+        {
+            matchRecord.FinishedAtUtc = playedAt;
+            matchRecord.WinnerSide = winnerSide;
+        }
+
         await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        room.MarkDuelResultsRecorded();
+
+        DuelMetrics.MatchesFinished.Add(1,
+            new KeyValuePair<string, object?>("winner_side", winnerSide));
+        foreach (var delta in eloDeltas)
+            DuelMetrics.EloDelta.Record(delta);
+        return true;
     }
 
-    /// <summary>
-    /// Open the persistent registry row when a match is hosted. The row
-    /// survives process restarts, unlike the in-memory room.
-    /// </summary>
-    private async Task OpenMatchRecordAsync(string code, Guid? hostUserId, string hostName, Guid? hostDeckId)
+    /// <summary>Persist the room and its first round atomically at host time.</summary>
+    private async Task OpenMatchRecordAsync(MatchRoom room)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        db.MatchRecords.Add(new MatchRecord
+        var hostUserId = room.SideUser(DuelSide.Player1);
+        var now = DateTime.UtcNow;
+        var record = new MatchRecord
         {
-            Code = code,
+            Code = room.Code,
             HostUserId = hostUserId,
-            HostName = hostName,
-            HostDeckId = hostDeckId,
-            CreatedAtUtc = DateTime.UtcNow,
+            HostName = room.SideNames[DuelSide.Player1],
+            HostDeckId = room.HostDeckId,
+            CreatedAtUtc = now,
+        };
+        db.MatchRecords.Add(record);
+        db.MatchRounds.Add(new MatchRound
+        {
+            Id = room.CurrentRoundId,
+            MatchCode = room.Code,
+            RoundNumber = room.CurrentRoundNumber,
+            HostUserId = hostUserId,
+            HostDeckId = room.HostDeckId,
+            StartedAtUtc = now,
         });
         await db.SaveChangesAsync();
     }
 
-    /// <summary>Fill in the joiner side once the second seat is taken.</summary>
-    private async Task FillJoinerAsync(string code, Guid? joinerUserId, string joinerName, Guid? joinerDeckId)
+    /// <summary>Fill the joiner details on both the room summary and current round.</summary>
+    private async Task FillJoinerAsync(MatchRoom room)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        var record = await db.MatchRecords.SingleOrDefaultAsync(m => m.Code == code);
-        if (record is null)
+        var record = await db.MatchRecords.SingleOrDefaultAsync(m => m.Code == room.Code);
+        var round = await db.MatchRounds.SingleOrDefaultAsync(r => r.Id == room.CurrentRoundId);
+        if (record is null || round is null)
             return;
+
+        var joinerUserId = room.SideUser(DuelSide.Player2);
+        var joinerName = room.SideNames[DuelSide.Player2];
+        var joinerDeckId = room.JoinerDeckId;
+        var ranked = record.HostUserId.HasValue
+            && joinerUserId.HasValue
+            && record.HostUserId != joinerUserId
+            && record.HostDeckId.HasValue
+            && joinerDeckId.HasValue;
         record.JoinerUserId = joinerUserId;
         record.JoinerName = joinerName;
         record.JoinerDeckId = joinerDeckId;
-        record.IsRanked = record.HostUserId.HasValue
-            && joinerUserId.HasValue
-            && record.HostUserId != joinerUserId;
+        record.IsRanked = ranked;
+        round.JoinerUserId = joinerUserId;
+        round.JoinerDeckId = joinerDeckId;
+        round.IsRanked = ranked;
         await db.SaveChangesAsync();
     }
 
-    /// <summary>Close the registry row at winner announcement. Idempotent:
-    /// only the first close stamps the finish.</summary>
-    private async Task CloseMatchRecordAsync(string code, string winnerSide)
+    /// <summary>Persist the next round before publishing its first game state.</summary>
+    private async Task OpenNextRoundAsync(MatchRoom room)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        var record = await db.MatchRecords.SingleOrDefaultAsync(m => m.Code == code);
-        if (record is null || record.FinishedAtUtc is not null)
+        var record = await db.MatchRecords.SingleOrDefaultAsync(m => m.Code == room.Code);
+        if (record is null)
             return;
-        record.FinishedAtUtc = DateTime.UtcNow;
-        record.WinnerSide = winnerSide;
+        var now = DateTime.UtcNow;
+        record.FinishedAtUtc = null;
+        record.WinnerSide = null;
+        db.MatchRounds.Add(new MatchRound
+        {
+            Id = room.CurrentRoundId,
+            MatchCode = room.Code,
+            RoundNumber = room.CurrentRoundNumber,
+            HostUserId = room.SideUser(DuelSide.Player1),
+            HostDeckId = room.HostDeckId,
+            JoinerUserId = room.SideUser(DuelSide.Player2),
+            JoinerDeckId = room.JoinerDeckId,
+            StartedAtUtc = now,
+            IsRanked = record.IsRanked,
+        });
         await db.SaveChangesAsync();
     }
 

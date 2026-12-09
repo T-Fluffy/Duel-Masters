@@ -17,6 +17,7 @@ public class AppDbContext : DbContext
     public DbSet<PlayerProfile> PlayerProfiles => Set<PlayerProfile>();
     public DbSet<DuelResult> DuelResults => Set<DuelResult>();
     public DbSet<MatchRecord> MatchRecords => Set<MatchRecord>();
+    public DbSet<MatchRound> MatchRounds => Set<MatchRound>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -79,7 +80,12 @@ public class AppDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(d => d.DeckId)
                 .OnDelete(DeleteBehavior.SetNull);
+            e.HasOne(d => d.MatchRound)
+                .WithMany()
+                .HasForeignKey(d => d.MatchRoundId)
+                .OnDelete(DeleteBehavior.SetNull);
             e.HasIndex(d => new { d.UserId, d.PlayedAtUtc });
+            e.HasIndex(d => new { d.MatchRoundId, d.UserId }).IsUnique();
         });
 
         modelBuilder.Entity<MatchRecord>(e =>
@@ -87,6 +93,18 @@ public class AppDbContext : DbContext
             e.HasKey(m => m.Code);
             e.Property(m => m.Code).HasMaxLength(16);
             e.HasIndex(m => m.CreatedAtUtc);
+        });
+
+        modelBuilder.Entity<MatchRound>(e =>
+        {
+            e.HasKey(r => r.Id);
+            e.Property(r => r.MatchCode).HasMaxLength(16).IsRequired();
+            e.HasOne(r => r.Match)
+                .WithMany()
+                .HasForeignKey(r => r.MatchCode)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasIndex(r => new { r.MatchCode, r.RoundNumber }).IsUnique();
+            e.HasIndex(r => r.StartedAtUtc);
         });
     }
 }

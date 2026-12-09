@@ -133,6 +133,9 @@ namespace DuelMasters.Server.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<Guid?>("MatchRoundId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime>("PlayedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -145,6 +148,9 @@ namespace DuelMasters.Server.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("DeckId");
+
+                    b.HasIndex("MatchRoundId", "UserId")
+                        .IsUnique();
 
                     b.HasIndex("UserId", "PlayedAtUtc");
 
@@ -194,6 +200,54 @@ namespace DuelMasters.Server.Migrations
                     b.HasIndex("CreatedAtUtc");
 
                     b.ToTable("MatchRecords");
+                });
+
+            modelBuilder.Entity("DuelMasters.Server.Models.MatchRound", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("FinishedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("HostDeckId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("HostUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsRanked")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid?>("JoinerDeckId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("JoinerUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("MatchCode")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<int>("RoundNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("StartedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("WinnerSide")
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("StartedAtUtc");
+
+                    b.HasIndex("MatchCode", "RoundNumber")
+                        .IsUnique();
+
+                    b.ToTable("MatchRounds");
                 });
 
             modelBuilder.Entity("DuelMasters.Server.Models.PlayerProfile", b =>
@@ -315,6 +369,11 @@ namespace DuelMasters.Server.Migrations
                         .HasForeignKey("DeckId")
                         .OnDelete(DeleteBehavior.SetNull);
 
+                    b.HasOne("DuelMasters.Server.Models.MatchRound", "MatchRound")
+                        .WithMany()
+                        .HasForeignKey("MatchRoundId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("DuelMasters.Server.Models.User", "User")
                         .WithMany()
                         .HasForeignKey("UserId")
@@ -323,7 +382,20 @@ namespace DuelMasters.Server.Migrations
 
                     b.Navigation("Deck");
 
+                    b.Navigation("MatchRound");
+
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("DuelMasters.Server.Models.MatchRound", b =>
+                {
+                    b.HasOne("DuelMasters.Server.Models.MatchRecord", "Match")
+                        .WithMany()
+                        .HasForeignKey("MatchCode")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Match");
                 });
 
             modelBuilder.Entity("DuelMasters.Server.Models.PlayerProfile", b =>

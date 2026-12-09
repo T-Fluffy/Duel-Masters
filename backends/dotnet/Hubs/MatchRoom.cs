@@ -39,6 +39,7 @@ public sealed class MatchRoom
     private readonly Guid? _hostDeckId;
     private Guid? _joinerDeckId;
     private readonly Func<Guid, List<Card>?>? _deckLoader;
+    private bool _duelResultsRecordedForRound;
 
     public bool Started => _game is not null;
     public bool HasSecondPlayer => SideConnections.ContainsKey(DuelSide.Player2);
@@ -46,22 +47,26 @@ public sealed class MatchRoom
 
     /// <summary>Server-origin write guard: each finished round records its two
     /// <see cref="DuelResult" /> rows exactly once, then is re-armed at rematch.</summary>
-    public bool DuelResultsRecordedForRound { get; private set; }
+    public bool DuelResultsRecordedForRound
+    {
+        get { lock (_gate) return _duelResultsRecordedForRound; }
+    }
+
+    public Guid CurrentRoundId { get; private set; } = Guid.NewGuid();
+
+    public int CurrentRoundNumber { get; private set; } = 1;
 
     public Guid? HostDeckId => _hostDeckId;
 
     public Guid? JoinerDeckId => _joinerDeckId;
 
-    /// <summary>Atomically claim the per-round result write. Returns false when
-    /// another call already claimed it, keeping the write exactly-once.</summary>
-    public bool TryMarkDuelResultsRecorded()
+    /// <summary>Set the local fast-path after the durable database transaction
+    /// commits. The database round claim is the cross-call/process authority.</summary>
+    public void MarkDuelResultsRecorded()
     {
         lock (_gate)
         {
-            if (DuelResultsRecordedForRound)
-                return false;
-            DuelResultsRecordedForRound = true;
-            return true;
+            _duelResultsRecordedForRound = true;
         }
     }
 
@@ -189,7 +194,7 @@ public sealed class MatchRoom
         _pendingAttackerIndex = null;
         _pendingBlocksAvailable = 0;
         _rematchRequested.Clear();
-        DuelResultsRecordedForRound = false;
+        _duelResultsRecordedForRound = false;
         Bot = IsBotSide(DuelSide.Player2) ? new MatchBot(this, p2, DuelSide.Player2) : null;
     }
 
@@ -219,6 +224,8 @@ public sealed class MatchRoom
             var other = side == DuelSide.Player1 ? DuelSide.Player2 : DuelSide.Player1;
             if (IsBotSide(other) || _rematchRequested.TryGetValue(other, out var ready) && ready)
             {
+                CurrentRoundNumber++;
+                CurrentRoundId = Guid.NewGuid();
                 StartGameCore();
                 return (true, null);
             }

@@ -15,6 +15,11 @@ public class DuelResult
     /// <summary>The networked match code this record belongs to (grouping key).</summary>
     public string MatchCode { get; set; } = "";
 
+    /// <summary>Durable round identity. Nullable only for results created before
+    /// per-round IDs were introduced.</summary>
+    public Guid? MatchRoundId { get; set; }
+    public MatchRound? MatchRound { get; set; }
+
     public bool Won { get; set; }
 
     /// <summary>The deck that side piloted, if any.</summary>

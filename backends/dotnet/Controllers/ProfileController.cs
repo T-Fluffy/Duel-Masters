@@ -12,7 +12,7 @@ using DuelMasters.Server.Models;
 
 namespace DuelMasters.Server.Controllers;
 
-public record ProfileStatsResponse(int Wins, int Losses, int Total, List<RecentDuelResponse> RecentDuelResponse);
+public record ProfileStatsResponse(int Wins, int Losses, int Total, List<RecentDuelResponse> Recent);
 public record RecentDuelResponse(bool Won, string MatchCode, DateTime PlayedAtUtc);
 public record ProfileUpdateRequest(string? Nickname, string? Country, string? AvatarBase64, Guid? FavouriteDeckId,
     DateTime? DateOfBirth, string? Bio, string? BackgroundBase64);
