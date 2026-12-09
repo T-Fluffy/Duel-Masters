@@ -435,14 +435,16 @@ internal static class Program
         await duplicate.Conn.StartAsync();
         var selfJoin = await duplicate.Conn.InvokeAsync<MatchInfo?>(DuelContract.Hub.JoinMatch,
             hostInfo.MatchCode, "E2E duplicate", hostDeckId);
-        if (selfJoin is not null || !duplicate.Errors.Any(e => e.Contains("same account", StringComparison.OrdinalIgnoreCase)))
+        if (selfJoin is not null
+            || !await WaitForQueuedErrorAsync(duplicate, "same account", TimeSpan.FromSeconds(5)))
             Failure("same account was allowed to occupy both ranked seats");
         await duplicate.Conn.StopAsync();
 
         // A different user also cannot join while borrowing the host's deck.
         var wrongDeckJoin = await joiner.Conn.InvokeAsync<MatchInfo?>(DuelContract.Hub.JoinMatch,
             hostInfo.MatchCode, "E2E wrong deck", hostDeckId);
-        if (wrongDeckJoin is not null || !joiner.Errors.Any(e => e.Contains("belongs to your account", StringComparison.OrdinalIgnoreCase)))
+        if (wrongDeckJoin is not null
+            || !await WaitForQueuedErrorAsync(joiner, "belongs to your account", TimeSpan.FromSeconds(5)))
             Failure("joiner was allowed to use another account's saved deck");
 
         var joinInfo = await joiner.Conn.InvokeAsync<MatchInfo>(DuelContract.Hub.JoinMatch,
@@ -1322,6 +1324,19 @@ internal static class Program
     private static (string Side, int Index)? PickTarget(Bot b, CardRule rule)
     {
         return GatherableTargets(b, rule).FirstOrDefault();
+    }
+
+    private static async Task<bool> WaitForQueuedErrorAsync(Bot bot, string expected, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            while (bot.Errors.TryDequeue(out var error))
+                if (error.Contains(expected, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            await Task.Delay(25);
+        }
+        return false;
     }
 
     private static async Task<bool> TryInvoke(Bot b, string method, params object?[] args)

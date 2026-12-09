@@ -1,4 +1,6 @@
-# Duel Masters Phase 1.5 local stack: PostgreSQL + .NET API.
+# Duel Masters local stack: PostgreSQL + Redis + .NET API + telemetry collector.
+name: duelmasters
+
 services:
   db:
     image: postgres:16
@@ -65,3 +67,5 @@ services:
 
 volumes:
   pgdata:
+    # Keep the existing local database across the Compose project rename.
+    name: backends_pgdata
