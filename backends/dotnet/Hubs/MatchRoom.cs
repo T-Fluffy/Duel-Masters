@@ -40,8 +40,10 @@ public sealed class MatchRoom
     private Guid? _joinerDeckId;
     private readonly Func<Guid, List<Card>?>? _deckLoader;
     private bool _duelResultsRecordedForRound;
+    private long _snapshotRevision;
 
     public bool Started => _game is not null;
+    public bool RestoredFromSnapshot { get; private set; }
     public bool HasSecondPlayer => SideConnections.ContainsKey(DuelSide.Player2);
     public bool IsGameOver => _game is not null && _game.IsGameOver;
 
@@ -59,6 +61,71 @@ public sealed class MatchRoom
     public Guid? HostDeckId => _hostDeckId;
 
     public Guid? JoinerDeckId => _joinerDeckId;
+
+    /// <summary>Capture the game and room-only decision state under the room gate.</summary>
+    public MatchRoomSnapshot? CapturePersistentSnapshot()
+    {
+        lock (_gate)
+        {
+            if (_game is null)
+                return null;
+            return new MatchRoomSnapshot
+            {
+                Revision = ++_snapshotRevision,
+                Game = _game.CaptureSnapshot(),
+                PendingAttackerIndex = _pendingAttackerIndex,
+                PendingBlocksAvailable = _pendingBlocksAvailable,
+                CurrentRoundId = CurrentRoundId,
+                CurrentRoundNumber = CurrentRoundNumber,
+                DuelResultsRecordedForRound = _duelResultsRecordedForRound,
+                IsBotMatch = IsBotSide(DuelSide.Player2),
+                RematchRequested = new Dictionary<string, bool>(_rematchRequested),
+            };
+        }
+    }
+
+    /// <summary>Rehydrate a disconnected room from durable metadata and a validated snapshot.</summary>
+    public static MatchRoom Restore(
+        string code,
+        string hostName,
+        Guid? hostUserId,
+        Guid? hostDeckId,
+        string joinerName,
+        Guid? joinerUserId,
+        Guid? joinerDeckId,
+        MatchRoomSnapshot snapshot,
+        Func<Guid, List<Card>?>? deckLoader = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.Version != MatchRoomSnapshot.CurrentVersion)
+            throw new InvalidOperationException($"Unsupported match-room snapshot version {snapshot.Version}.");
+        if (snapshot.CurrentRoundId == Guid.Empty || snapshot.CurrentRoundNumber < 1)
+            throw new InvalidOperationException("Match-room snapshot has invalid round metadata.");
+
+        var room = new MatchRoom(code, "", hostName, hostDeckId, deckLoader)
+        {
+            _joinerDeckId = joinerDeckId,
+            CurrentRoundId = snapshot.CurrentRoundId,
+            CurrentRoundNumber = snapshot.CurrentRoundNumber,
+            _duelResultsRecordedForRound = snapshot.DuelResultsRecordedForRound,
+            _snapshotRevision = snapshot.Revision,
+            _game = DuelGame.RestoreSnapshot(snapshot.Game),
+            _pendingAttackerIndex = snapshot.PendingAttackerIndex,
+            _pendingBlocksAvailable = snapshot.PendingBlocksAvailable,
+            RestoredFromSnapshot = true,
+        };
+        room.SideNames[DuelSide.Player2] = joinerName;
+        room.SideConnections[DuelSide.Player2] = snapshot.IsBotMatch
+            ? MatchBot.ConnectionPrefix + code
+            : "";
+        room._sideUserIds[DuelSide.Player1] = hostUserId;
+        room._sideUserIds[DuelSide.Player2] = joinerUserId;
+        foreach (var request in snapshot.RematchRequested)
+            room._rematchRequested[request.Key] = request.Value;
+        if (snapshot.IsBotMatch)
+            room.Bot = new MatchBot(room, room._game!.Player2, DuelSide.Player2);
+        return room;
+    }
 
     /// <summary>Set the local fast-path after the durable database transaction
     /// commits. The database round claim is the cross-call/process authority.</summary>
@@ -185,7 +252,7 @@ public sealed class MatchRoom
 
     private void StartGameCore()
     {
-        var rng = new Random();
+        var rng = new SnapshotRandom();
         var p1 = new Player(SideNames[DuelSide.Player1], BuildDeck(_hostDeckId, rng));
         var p2 = new Player(SideNames[DuelSide.Player2], BuildDeck(_joinerDeckId, rng));
         var game = new DuelGame(p1, p2, rng);

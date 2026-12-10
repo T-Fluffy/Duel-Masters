@@ -28,4 +28,10 @@ public class MatchRecord
 
     /// <summary>True when both seats were held by authenticated humans.</summary>
     public bool IsRanked { get; set; }
+
+    /// <summary>Latest versioned game/room snapshot, written before state is broadcast.</summary>
+    public string? SnapshotJson { get; set; }
+
+    /// <summary>Monotonic room snapshot revision; prevents out-of-order writes.</summary>
+    public long SnapshotRevision { get; set; }
 }

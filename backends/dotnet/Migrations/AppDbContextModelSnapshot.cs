@@ -192,6 +192,12 @@ namespace DuelMasters.Server.Migrations
                     b.Property<Guid?>("JoinerUserId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("SnapshotJson")
+                        .HasColumnType("text");
+
+                    b.Property<long>("SnapshotRevision")
+                        .HasColumnType("bigint");
+
                     b.Property<string>("WinnerSide")
                         .HasColumnType("text");
 

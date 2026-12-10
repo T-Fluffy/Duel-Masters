@@ -44,8 +44,12 @@ public sealed class DuelGame
     private int _attackDecisionValue;
     private readonly List<CardInstance> _attackDecisionTargets = new();
 
-    /// <summary>Continuation of an attack interrupted by a may-choice, run once the window closes.</summary>
-    private Action? _attackContinuation;
+    /// <summary>Explicit continuation state for an attack interrupted by a may-choice.</summary>
+    private AttackContinuationKind _attackContinuationKind;
+    private CardInstance? _attackContinuationAttacker;
+    private Player? _attackContinuationBlockerOwner;
+    private int? _attackContinuationBlockerIndex;
+    private CardInstance? _attackContinuationCreatureTarget;
 
     /// <summary>
     /// Effects granted by a tap ability that persist until the end of the current
@@ -86,7 +90,7 @@ public sealed class DuelGame
     {
         Player1 = player1 ?? throw new ArgumentNullException(nameof(player1));
         Player2 = player2 ?? throw new ArgumentNullException(nameof(player2));
-        Rng = rng ?? new Random();
+        Rng = rng ?? new SnapshotRandom();
     }
 
     public Player Player1 { get; }
@@ -150,6 +154,279 @@ public sealed class DuelGame
 
     /// <summary>The broken Shield Trigger cards awaiting a free-play decision, in break order.</summary>
     public IReadOnlyList<CardInstance> PendingShieldTriggers => _pendingShieldTriggers;
+
+    /// <summary>Capture every rules-relevant mutable value in a versioned snapshot.</summary>
+    public DuelGameSnapshot CaptureSnapshot()
+    {
+        if (Rng is not SnapshotRandom snapshotRandom)
+            throw new InvalidOperationException("This game uses a non-snapshot-capable random source.");
+
+        var cardIds = new Dictionary<Card, string>(ReferenceEqualityComparer.Instance);
+        var instanceIds = new Dictionary<CardInstance, string>(ReferenceEqualityComparer.Instance);
+        var cards = new List<CardSnapshot>();
+        var instances = new List<CardInstanceSnapshot>();
+
+        string AddCard(Card card)
+        {
+            if (cardIds.TryGetValue(card, out var existing))
+                return existing;
+            var id = $"c{cards.Count}";
+            cardIds.Add(card, id);
+            cards.Add(new CardSnapshot
+            {
+                Key = id,
+                Id = card.Id,
+                Name = card.Name,
+                Civilization = card.Civilization,
+                CardType = card.CardType,
+                ManaCost = card.ManaCost,
+                Power = card.Power,
+                Race = card.Race,
+                Keywords = card.Keywords.ToArray(),
+                Effects = card.Effects.ToArray(),
+                EvolutionOf = card.EvolutionOf,
+                TapAbilities = card.TapAbilities.ToArray(),
+                CrewCivilization = card.CrewCivilization,
+            });
+            return id;
+        }
+
+        string AddInstance(CardInstance instance)
+        {
+            if (instanceIds.TryGetValue(instance, out var existing))
+                return existing;
+            var id = $"i{instances.Count}";
+            instanceIds.Add(instance, id);
+            var cardId = AddCard(instance.Card);
+            var state = new CardInstanceSnapshot
+            {
+                Id = id,
+                CardId = cardId,
+                OwnerIndex = instance.Owner is null ? null : PlayerIndex(instance.Owner),
+                Zone = instance.Zone,
+                IsTapped = instance.IsTapped,
+                IsSummoningSick = instance.IsSummoningSick,
+                AttackedThisTurn = instance.AttackedThisTurn,
+                TempPower = instance.TempPower,
+                TempAttackPower = instance.TempAttackPower,
+                TempKeywords = instance.TempKeywords.ToArray(),
+            };
+            instances.Add(state);
+            state.UnderneathIds = instance.Underneath.Select(AddInstance).ToArray();
+            return id;
+        }
+
+        PlayerSnapshot CapturePlayer(Player player) => new()
+        {
+            Name = player.Name,
+            DeckCardIds = player.Deck.Select(AddCard).ToArray(),
+            ShieldCardIds = player.Shields.Select(AddCard).ToArray(),
+            HandInstanceIds = player.Hand.Select(AddInstance).ToArray(),
+            ManaInstanceIds = player.ManaZone.Select(AddInstance).ToArray(),
+            BattleInstanceIds = player.BattleZone.Select(AddInstance).ToArray(),
+            GraveyardInstanceIds = player.Graveyard.Select(AddInstance).ToArray(),
+            HasLost = player.HasLost,
+        };
+
+        var playerSnapshots = new[] { CapturePlayer(Player1), CapturePlayer(Player2) };
+        foreach (var trigger in _pendingShieldTriggers)
+            AddInstance(trigger);
+        foreach (var card in _scryCards)
+            AddCard(card);
+        if (_attackDecisionSource is not null)
+            AddInstance(_attackDecisionSource);
+        foreach (var target in _attackDecisionTargets)
+            AddInstance(target);
+        foreach (var instance in _pendingDestroyAfterBattle)
+            AddInstance(instance);
+        foreach (var instance in _pendingDestroyAtEot)
+            AddInstance(instance);
+
+        return new DuelGameSnapshot
+        {
+            Players = playerSnapshots,
+            Cards = cards.ToArray(),
+            Instances = instances.ToArray(),
+            ActiveIndex = _activeIndex,
+            Phase = Phase,
+            TurnNumber = TurnNumber,
+            ManaChargedThisTurn = _manaChargedThisTurn,
+            HasAttackedThisTurn = _hasAttackedThisTurn,
+            CastSpellThisTurn = _castSpellThisTurn,
+            WinnerIndex = Winner is null ? null : PlayerIndex(Winner),
+            RandomState = snapshotRandom.CaptureState(),
+            PendingShieldTriggerIds = _pendingShieldTriggers.Select(id => instanceIds[id]).ToArray(),
+            ShieldTriggerOwnerIndex = _shieldTriggerOwner is null ? null : PlayerIndex(_shieldTriggerOwner),
+            ScryOwnerIndex = _scryOwner is null ? null : PlayerIndex(_scryOwner),
+            ScryCardIds = _scryCards.Select(card => cardIds[card]).ToArray(),
+            AttackDecisionKind = _attackDecisionKind,
+            AttackDecisionSourceId = _attackDecisionSource is null ? null : instanceIds[_attackDecisionSource],
+            AttackDecisionValue = _attackDecisionValue,
+            AttackDecisionTargetIds = _attackDecisionTargets.Select(target => instanceIds[target]).ToArray(),
+            PendingDestroyAfterBattleIds = _pendingDestroyAfterBattle.Select(instance => instanceIds[instance]).ToArray(),
+            PendingDestroyAtEndOfTurnIds = _pendingDestroyAtEot.Select(instance => instanceIds[instance]).ToArray(),
+            PendingMustAttackRaces = _pendingMustAttackRaces.ToArray(),
+            PendingTurnEffects = _pendingTurnEffects.Select(effect => new PendingTurnEffectSnapshot
+            {
+                Id = effect.Id,
+                OwnerIndex = PlayerIndex(effect.Owner),
+                Race = effect.Race,
+                Value = effect.Value,
+            }).ToArray(),
+            AttackContinuation = _attackContinuationKind == AttackContinuationKind.None
+                ? null
+                : new AttackContinuationSnapshot
+                {
+                    Kind = _attackContinuationKind,
+                    AttackerId = instanceIds[_attackContinuationAttacker!],
+                    BlockerOwnerIndex = _attackContinuationBlockerOwner is null
+                        ? null
+                        : PlayerIndex(_attackContinuationBlockerOwner),
+                    BlockerIndex = _attackContinuationBlockerIndex,
+                    CreatureTargetId = _attackContinuationCreatureTarget is null
+                        ? null
+                        : instanceIds[_attackContinuationCreatureTarget],
+                },
+        };
+    }
+
+    /// <summary>Restore a game snapshot, rejecting unknown versions and invalid references.</summary>
+    public static DuelGame RestoreSnapshot(DuelGameSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.Version != DuelGameSnapshot.CurrentVersion)
+            throw new InvalidOperationException($"Unsupported duel snapshot version {snapshot.Version}.");
+        if (snapshot.Players is not { Length: 2 })
+            throw new InvalidOperationException("A duel snapshot must contain exactly two players.");
+
+        var cards = snapshot.Cards.ToDictionary(c => c.Key, c => new Card(
+            c.Id, c.Name, c.Civilization, c.CardType, c.ManaCost, c.Power, c.Race,
+            c.Keywords, c.Effects, c.EvolutionOf, c.TapAbilities, c.CrewCivilization),
+            StringComparer.Ordinal);
+        Card GetCard(string id) => cards.TryGetValue(id, out var card)
+            ? card
+            : throw new InvalidOperationException($"Snapshot references missing card '{id}'.");
+
+        var players = snapshot.Players.Select(p => new Player(p.Name, p.DeckCardIds.Select(GetCard))).ToArray();
+        var player1 = players[0];
+        var player2 = players[1];
+        var restored = new DuelGame(player1, player2, new SnapshotRandom(snapshot.RandomState));
+        var instances = new Dictionary<string, CardInstance>(StringComparer.Ordinal);
+
+        foreach (var state in snapshot.Instances)
+        {
+            var owner = state.OwnerIndex switch
+            {
+                null => null,
+                0 => player1,
+                1 => player2,
+                _ => throw new InvalidOperationException("Snapshot contains an invalid instance owner."),
+            };
+            var instance = new CardInstance(GetCard(state.CardId), owner)
+            {
+                Zone = state.Zone,
+                IsTapped = state.IsTapped,
+                IsSummoningSick = state.IsSummoningSick,
+                AttackedThisTurn = state.AttackedThisTurn,
+                TempPower = state.TempPower,
+                TempAttackPower = state.TempAttackPower,
+                TempKeywords = new HashSet<Keyword>(state.TempKeywords),
+            };
+            instances.Add(state.Id, instance);
+        }
+
+        CardInstance GetInstance(string id) => instances.TryGetValue(id, out var instance)
+            ? instance
+            : throw new InvalidOperationException($"Snapshot references missing card instance '{id}'.");
+        foreach (var state in snapshot.Instances)
+            GetInstance(state.Id).Underneath.AddRange(state.UnderneathIds.Select(GetInstance));
+
+        static void AddInstances(List<CardInstance> target, string[] ids, Func<string, CardInstance> resolve) =>
+            target.AddRange(ids.Select(resolve));
+        for (var index = 0; index < players.Length; index++)
+        {
+            var state = snapshot.Players[index];
+            var player = players[index];
+            player.Deck.Clear();
+            player.Deck.AddRange(state.DeckCardIds.Select(GetCard));
+            player.Shields.AddRange(state.ShieldCardIds.Select(GetCard));
+            AddInstances(player.Hand, state.HandInstanceIds, GetInstance);
+            AddInstances(player.ManaZone, state.ManaInstanceIds, GetInstance);
+            AddInstances(player.BattleZone, state.BattleInstanceIds, GetInstance);
+            AddInstances(player.Graveyard, state.GraveyardInstanceIds, GetInstance);
+            player.HasLost = state.HasLost;
+        }
+
+        Player GetPlayer(int index) => index switch
+        {
+            0 => player1,
+            1 => player2,
+            _ => throw new InvalidOperationException("Snapshot contains an invalid player index."),
+        };
+        restored._activeIndex = snapshot.ActiveIndex is 0 or 1
+            ? snapshot.ActiveIndex
+            : throw new InvalidOperationException("Snapshot contains an invalid active player.");
+        restored.Phase = snapshot.Phase;
+        restored.TurnNumber = snapshot.TurnNumber;
+        restored._manaChargedThisTurn = snapshot.ManaChargedThisTurn;
+        restored._hasAttackedThisTurn = snapshot.HasAttackedThisTurn;
+        restored._castSpellThisTurn = snapshot.CastSpellThisTurn;
+        restored.Winner = snapshot.WinnerIndex is int winnerIndex ? GetPlayer(winnerIndex) : null;
+        restored._pendingShieldTriggers.AddRange(snapshot.PendingShieldTriggerIds.Select(GetInstance));
+        restored._shieldTriggerOwner = snapshot.ShieldTriggerOwnerIndex is int shieldOwner ? GetPlayer(shieldOwner) : null;
+        restored._scryOwner = snapshot.ScryOwnerIndex is int scryOwner ? GetPlayer(scryOwner) : null;
+        restored._scryCards.AddRange(snapshot.ScryCardIds.Select(GetCard));
+        restored._attackDecisionKind = snapshot.AttackDecisionKind;
+        restored._attackDecisionSource = snapshot.AttackDecisionSourceId is null
+            ? null
+            : GetInstance(snapshot.AttackDecisionSourceId);
+        restored._attackDecisionValue = snapshot.AttackDecisionValue;
+        restored._attackDecisionTargets.AddRange(snapshot.AttackDecisionTargetIds.Select(GetInstance));
+        foreach (var id in snapshot.PendingDestroyAfterBattleIds)
+            restored._pendingDestroyAfterBattle.Add(GetInstance(id));
+        foreach (var id in snapshot.PendingDestroyAtEndOfTurnIds)
+            restored._pendingDestroyAtEot.Add(GetInstance(id));
+        restored._pendingMustAttackRaces.UnionWith(snapshot.PendingMustAttackRaces);
+        foreach (var effect in snapshot.PendingTurnEffects)
+            restored._pendingTurnEffects.Add(new PendingTurnEffect(effect.Id, GetPlayer(effect.OwnerIndex), effect.Race, effect.Value));
+        if (snapshot.AttackContinuation is { } continuation)
+        {
+            restored._attackContinuationKind = continuation.Kind;
+            restored._attackContinuationAttacker = GetInstance(continuation.AttackerId);
+            restored._attackContinuationBlockerOwner = continuation.BlockerOwnerIndex is int blockerOwner
+                ? GetPlayer(blockerOwner)
+                : null;
+            restored._attackContinuationBlockerIndex = continuation.BlockerIndex;
+            restored._attackContinuationCreatureTarget = continuation.CreatureTargetId is null
+                ? null
+                : GetInstance(continuation.CreatureTargetId);
+        }
+        ValidateSnapshotReferences(snapshot, instances.Keys.ToHashSet(StringComparer.Ordinal));
+        return restored;
+    }
+
+    private int PlayerIndex(Player player)
+    {
+        if (ReferenceEquals(player, Player1))
+            return 0;
+        if (ReferenceEquals(player, Player2))
+            return 1;
+        throw new InvalidOperationException("Game state references a player outside this duel.");
+    }
+
+    private static void ValidateSnapshotReferences(
+        DuelGameSnapshot snapshot,
+        IReadOnlySet<string> instances)
+    {
+        foreach (var state in snapshot.Instances)
+            foreach (var childId in state.UnderneathIds)
+                if (!instances.Contains(childId))
+                    throw new InvalidOperationException($"Snapshot references missing underlying instance '{childId}'.");
+        if (snapshot.AttackContinuation is { } continuation
+            && (continuation.Kind == AttackContinuationKind.None || !instances.Contains(continuation.AttackerId)
+                || continuation.CreatureTargetId is not null && !instances.Contains(continuation.CreatureTargetId)))
+            throw new InvalidOperationException("Snapshot contains an invalid suspended attack continuation.");
+    }
 
     // ------------------------------------------------------------------ setup
 
@@ -705,9 +982,28 @@ public sealed class DuelGame
 
     private void ResumePausedAttack()
     {
-        var continuation = _attackContinuation;
-        _attackContinuation = null;
-        continuation?.Invoke();
+        var kind = _attackContinuationKind;
+        var attacker = _attackContinuationAttacker;
+        var blockerOwner = _attackContinuationBlockerOwner;
+        var blockerIndex = _attackContinuationBlockerIndex;
+        var target = _attackContinuationCreatureTarget;
+
+        _attackContinuationKind = AttackContinuationKind.None;
+        _attackContinuationAttacker = null;
+        _attackContinuationBlockerOwner = null;
+        _attackContinuationBlockerIndex = null;
+        _attackContinuationCreatureTarget = null;
+
+        switch (kind)
+        {
+            case AttackContinuationKind.PlayerAttack when attacker is not null:
+                ResolvePlayerAttackAgainst(attacker, blockerOwner, blockerIndex);
+                break;
+            case AttackContinuationKind.CreatureAttack when attacker is not null && target is not null:
+                if (target.Zone == Zone.BattleZone)
+                    Battle(attacker, target);
+                break;
+        }
     }
 
     /// <summary>Common tap-creature validations shared by the decision-based activations.</summary>
@@ -1378,7 +1674,10 @@ public sealed class DuelGame
         // the attacker answers or declines.
         if (AttackDecisionWindowActive)
         {
-            _attackContinuation = () => ResolvePlayerAttackAgainst(attacker, blockerOwner, blockerIndex);
+            _attackContinuationKind = AttackContinuationKind.PlayerAttack;
+            _attackContinuationAttacker = attacker;
+            _attackContinuationBlockerOwner = blockerOwner;
+            _attackContinuationBlockerIndex = blockerIndex;
             return;
         }
 
@@ -1471,11 +1770,9 @@ public sealed class DuelGame
         // (Slaphappy on a small defender), in which case the battle simply fizzles.
         if (AttackDecisionWindowActive)
         {
-            _attackContinuation = () =>
-            {
-                if (target.Zone == Zone.BattleZone)
-                    Battle(attacker, target);
-            };
+            _attackContinuationKind = AttackContinuationKind.CreatureAttack;
+            _attackContinuationAttacker = attacker;
+            _attackContinuationCreatureTarget = target;
             return;
         }
 

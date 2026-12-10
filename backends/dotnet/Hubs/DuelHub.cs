@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
 using DuelMasters.Domain;
 using DuelMasters.Domain.Networking;
@@ -94,8 +95,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             // match-joined broadcast and the bot drive in BroadcastState.
             room.TryAddBot("AI (Standard)");
             room.SetSideUser(DuelSide.Player2, null);
-            await FillJoinerAsync(room);
             room.StartGame();
+            await FillJoinerAsync(room);
             await BroadcastMatchJoined(room);
             await BroadcastState(room);
         }
@@ -136,9 +137,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return null;
         }
         room.SetSideUser(DuelSide.Player2, CurrentUserIdOrNull());
-        await FillJoinerAsync(room);
-
         room.StartGame();
+        await FillJoinerAsync(room);
 
         await Groups.AddToGroupAsync(Context.ConnectionId, Group(code));
 
@@ -164,7 +164,13 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         var code = matchCode?.Trim().ToUpperInvariant() ?? "";
         if (!ActiveMatches.TryGetValue(code, out var room))
         {
-            await Clients.Caller.ReceiveActionError("No match found with that code. It may have ended or the server may have restarted.");
+            var restoredRoom = await RestoreMatchRoomAsync(code);
+            if (restoredRoom is not null)
+                room = ActiveMatches.GetOrAdd(code, restoredRoom);
+        }
+        if (room is null)
+        {
+            await Clients.Caller.ReceiveActionError("No recoverable active match was found with that code.");
             return null;
         }
 
@@ -185,6 +191,12 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return null;
         }
         var seatUser = room.SideUser(sideKey);
+        if (room.RestoredFromSnapshot
+            && (!seatUser.HasValue || seatUser != CurrentUserIdOrNull()))
+        {
+            await Clients.Caller.ReceiveActionError("Only the authenticated owner of a seat can reclaim it after a server restart.");
+            return null;
+        }
         if (seatUser.HasValue && seatUser != CurrentUserIdOrNull())
         {
             await Clients.Caller.ReceiveActionError("That seat belongs to another player.");
@@ -959,6 +971,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     private async Task BroadcastState(MatchRoom room)
     {
+        await PersistRoomSnapshotAsync(room);
+
         // Persist/announce a winner before clients can observe a game-over state;
         // otherwise the UI can immediately query stats before the result transaction
         // has committed.
@@ -1179,6 +1193,11 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         round.JoinerUserId = joinerUserId;
         round.JoinerDeckId = joinerDeckId;
         round.IsRanked = ranked;
+        if (room.CapturePersistentSnapshot() is { } snapshot)
+        {
+            record.SnapshotJson = JsonSerializer.Serialize(snapshot);
+            record.SnapshotRevision = snapshot.Revision;
+        }
         await db.SaveChangesAsync();
     }
 
@@ -1205,7 +1224,79 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             StartedAtUtc = now,
             IsRanked = record.IsRanked,
         });
+        if (room.CapturePersistentSnapshot() is { } snapshot)
+        {
+            record.SnapshotJson = JsonSerializer.Serialize(snapshot);
+            record.SnapshotRevision = snapshot.Revision;
+        }
         await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Store the latest immutable room snapshot before a resulting state is sent
+    /// to clients. A monotonic revision prevents delayed writes from rolling back
+    /// a newer accepted action.
+    /// </summary>
+    private async Task PersistRoomSnapshotAsync(MatchRoom room)
+    {
+        var snapshot = room.CapturePersistentSnapshot();
+        if (snapshot is null)
+            return;
+
+        var json = JsonSerializer.Serialize(snapshot);
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.MatchRecords
+            .Where(m => m.Code == room.Code && m.SnapshotRevision < snapshot.Revision)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(m => m.SnapshotJson, json)
+                .SetProperty(m => m.SnapshotRevision, snapshot.Revision));
+    }
+
+    /// <summary>Load and validate a durable active-room snapshot after process restart.</summary>
+    private async Task<MatchRoom?> RestoreMatchRoomAsync(string code)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var record = await db.MatchRecords.SingleOrDefaultAsync(m =>
+            m.Code == code && m.FinishedAtUtc == null && m.SnapshotJson != null);
+        if (record?.SnapshotJson is null)
+            return null;
+
+        MatchRoomSnapshot snapshot;
+        try
+        {
+            snapshot = JsonSerializer.Deserialize<MatchRoomSnapshot>(record.SnapshotJson)
+                ?? throw new JsonException("Snapshot payload was empty.");
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
+
+        if (snapshot.Revision != record.SnapshotRevision
+            || snapshot.CurrentRoundId == Guid.Empty
+            || !await db.MatchRounds.AnyAsync(r =>
+                r.Id == snapshot.CurrentRoundId && r.MatchCode == code && r.FinishedAtUtc == null))
+            return null;
+
+        try
+        {
+            return MatchRoom.Restore(
+                record.Code,
+                record.HostName,
+                record.HostUserId,
+                record.HostDeckId,
+                record.JoinerName,
+                record.JoinerUserId,
+                record.JoinerDeckId,
+                snapshot,
+                LoadDeckById);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private async Task BroadcastMatchJoined(MatchRoom room)
