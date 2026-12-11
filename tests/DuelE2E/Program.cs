@@ -21,6 +21,8 @@
 //   E2E_PASSWORD    test-user password (default: random per run; the harness
 //                   always registers a brand-new account, so no static value
 //                   is needed or committed)
+//   E2E_ONLY_PROCESS_RESTART=1 runs only the Docker-backed crash-recovery
+//                   scenario and restarts the duel-masters-server container.
 //
 // Exit code 0 on PASS, 1 on FAIL.
 using System;
@@ -31,6 +33,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.IO;
@@ -123,6 +126,12 @@ internal static class Program
                     throw new InvalidOperationException($"Crafted card {cid} missing from cards.json");
 
             var http = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+
+            if (string.Equals(Environment.GetEnvironmentVariable("E2E_ONLY_PROCESS_RESTART"), "1", StringComparison.Ordinal))
+            {
+                await RunProcessRestartRecoveryScenarioAsync(http);
+                return Finish();
+            }
 
             // --- auth + create decks (saved-deck path) ---
             var user = "e2e_" + Guid.NewGuid().ToString("N")[..10];
@@ -792,6 +801,205 @@ internal static class Program
 
         if (host.Errors.Count > 0 || joiner.Errors.Count > 0)
             Info($"reconnect scenario client errors: host={host.Errors.Count} joiner={joiner.Errors.Count}");
+    }
+
+    /// <summary>
+    /// Opt-in destructive integration check: persists a live match, restarts only
+    /// the Docker server container, reclaims both authenticated seats, continues
+    /// play, and verifies the recovered round still finalizes exactly once.
+    /// </summary>
+    private static async Task RunProcessRestartRecoveryScenarioAsync(HttpClient http)
+    {
+        var hostUser = "e2e_restart_h_" + Guid.NewGuid().ToString("N")[..8];
+        var joinerUser = "e2e_restart_j_" + Guid.NewGuid().ToString("N")[..8];
+        Info($"registering process-restart users {hostUser} and {joinerUser}");
+        await RegisterAsync(http, hostUser);
+        await RegisterAsync(http, joinerUser);
+        var hostToken = await LoginAsync(http, hostUser);
+        var joinerToken = await LoginAsync(http, joinerUser);
+        var hostAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        hostAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
+        var joinerAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        joinerAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", joinerToken);
+        var hostDeckId = await CreateDeckAsync(hostAuth, "E2E Restart Host", HostDeck);
+        var joinerDeckId = await CreateDeckAsync(joinerAuth, "E2E Restart Joiner", JoinerDeck);
+
+        var host = new Bot { Name = "E2E_RestartHost", Conn = NewConnection(hostToken) };
+        var joiner = new Bot { Name = "E2E_RestartJoiner", Conn = NewConnection(joinerToken) };
+        Wire(host);
+        Wire(joiner);
+        await host.Conn.StartAsync();
+        await joiner.Conn.StartAsync();
+        var hostInfo = await host.Conn.InvokeAsync<MatchInfo>(
+            DuelContract.Hub.HostMatch, "E2E restart host", hostDeckId, false);
+        host.Side = hostInfo.YourSide;
+        host.MatchCode = hostInfo.MatchCode;
+        var joinInfo = await joiner.Conn.InvokeAsync<MatchInfo>(
+            DuelContract.Hub.JoinMatch, hostInfo.MatchCode, "E2E restart joiner", joinerDeckId);
+        joiner.Side = joinInfo.YourSide;
+        joiner.MatchCode = hostInfo.MatchCode;
+        if (!await WaitForStateAsync(host, 10) || !await WaitForStateAsync(joiner, 10))
+            throw new InvalidOperationException("Restart scenario did not receive initial states.");
+
+        // Move beyond game setup so the persisted state has a non-initial phase.
+        var generation = host.LastStateGen;
+        await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn);
+        if (!await WaitForGenerationAsync(host, generation, 10))
+            throw new InvalidOperationException("StartTurn state was not broadcast before restart.");
+        generation = host.LastStateGen;
+        await host.Conn.InvokeAsync(DuelContract.Hub.Draw);
+        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Main")
+            throw new InvalidOperationException("Draw state was not broadcast before restart.");
+
+        var savedTurn = host.Latest!.TurnNumber;
+        var savedPhase = host.Latest.Phase;
+        var savedActiveSide = host.Latest.ActiveSide;
+        var savedHostHandCount = host.Latest.Players.Single(p => p.Side == host.Side).HandCount;
+        var savedHostDeckCount = host.Latest.Players.Single(p => p.Side == host.Side).DeckCount;
+        Info($"restarting server with match {host.MatchCode} at turn {savedTurn}, phase {savedPhase}");
+
+        await host.Conn.StopAsync();
+        await joiner.Conn.StopAsync();
+        await host.Conn.DisposeAsync();
+        await joiner.Conn.DisposeAsync();
+        await RestartServerContainerAsync();
+
+        host.Latest = null;
+        host.LastStateGen = 0;
+        host.StateCount = 0;
+        host.Conn = NewConnection(hostToken);
+        Wire(host);
+        joiner.Latest = null;
+        joiner.LastStateGen = 0;
+        joiner.StateCount = 0;
+        joiner.Conn = NewConnection(joinerToken);
+        Wire(joiner);
+        await host.Conn.StartAsync();
+        await joiner.Conn.StartAsync();
+
+        var hostRejoin = await RejoinAfterRestartAsync(host);
+        var joinerRejoin = await RejoinAfterRestartAsync(joiner);
+        if (hostRejoin is null || joinerRejoin is null)
+            throw new InvalidOperationException("An authenticated seat could not rejoin after process restart.");
+        if (!await WaitForStateAsync(host, 10) || !await WaitForStateAsync(joiner, 10))
+            throw new InvalidOperationException("Recovered state was not broadcast to both rejoined seats.");
+
+        foreach (var recovered in new[] { host, joiner })
+        {
+            var state = recovered.Latest!;
+            var own = state.Players.Single(p => p.Side == recovered.Side);
+            if (state.TurnNumber != savedTurn || state.Phase != savedPhase || state.ActiveSide != savedActiveSide)
+                Failure($"{recovered.Name} recovered turn/phase mismatch: turn {state.TurnNumber}, phase {state.Phase}");
+            if (recovered == host && (own.HandCount != savedHostHandCount || own.DeckCount != savedHostDeckCount))
+                Failure("host's hand/deck counts changed across process restart");
+        }
+
+        generation = host.LastStateGen;
+        await host.Conn.InvokeAsync(DuelContract.Hub.EndMainPhase);
+        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "End")
+            throw new InvalidOperationException("Recovered match did not accept the next host action.");
+        generation = host.LastStateGen;
+        await host.Conn.InvokeAsync(DuelContract.Hub.EndTurn);
+        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.ActiveSide != joiner.Side)
+            throw new InvalidOperationException("Recovered match did not advance to the other seat.");
+
+        await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender);
+        var finishedBy = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < finishedBy && host.Latest is not { IsGameOver: true })
+            await Task.Delay(100);
+        if (host.Latest is not { IsGameOver: true, WinnerId: var winner } || winner != host.Side)
+            Failure($"recovered surrender did not record the correct winner (got '{host.Latest?.WinnerId}')");
+
+        var hostResults = await CountRecentResultsForMatchAsync(hostAuth, host.MatchCode!);
+        var joinerResults = await CountRecentResultsForMatchAsync(joinerAuth, host.MatchCode!);
+        if (hostResults != 1 || joinerResults != 1)
+            Failure($"recovered round should have one result per user (host={hostResults}, joiner={joinerResults})");
+        else
+            Info($"process recovery passed: both seats resumed and one result per user persisted ({host.MatchCode})");
+
+        await host.Conn.InvokeAsync(DuelContract.Hub.Surrender); // A duplicate terminal action must not add results.
+        var hostResultsAfterDuplicate = await CountRecentResultsForMatchAsync(hostAuth, host.MatchCode!);
+        var joinerResultsAfterDuplicate = await CountRecentResultsForMatchAsync(joinerAuth, host.MatchCode!);
+        if (hostResultsAfterDuplicate != 1 || joinerResultsAfterDuplicate != 1)
+            Failure($"duplicate surrender changed recovered-round results (host={hostResultsAfterDuplicate}, joiner={joinerResultsAfterDuplicate})");
+
+        await host.Conn.DisposeAsync();
+        await joiner.Conn.DisposeAsync();
+        hostAuth.Dispose();
+        joinerAuth.Dispose();
+    }
+
+    private static async Task<MatchInfo?> RejoinAfterRestartAsync(Bot bot)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                var match = await bot.Conn.InvokeAsync<MatchInfo?>(
+                    DuelContract.Hub.RejoinMatch, bot.MatchCode, bot.Side);
+                if (match is not null)
+                    return match;
+            }
+            catch (Exception)
+            {
+                // Retry while the restarted host is completing initialization.
+            }
+            await Task.Delay(250);
+        }
+        return null;
+    }
+
+    private static async Task RestartServerContainerAsync()
+    {
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = "docker",
+            Arguments = "restart duel-masters-server",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        }) ?? throw new InvalidOperationException("Could not start Docker to restart the server container.");
+        var outputTask = process.StandardOutput.ReadToEndAsync();
+        var errorTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var output = await outputTask;
+        var error = await errorTask;
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"Docker server restart failed: {error}");
+
+        using var http = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(2) };
+        var deadline = DateTime.UtcNow.AddSeconds(45);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                using var response = await http.GetAsync("/health");
+                if (response.IsSuccessStatusCode)
+                {
+                    Info($"server container restarted ({output.Trim()})");
+                    return;
+                }
+            }
+            catch (HttpRequestException)
+            {
+                // The container is still coming back.
+            }
+            await Task.Delay(300);
+        }
+        throw new TimeoutException("Restarted server did not become healthy within 45 seconds.");
+    }
+
+    private static async Task<bool> WaitForGenerationAsync(Bot bot, long generation, int timeoutSec)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (bot.LastStateGen > generation)
+                return true;
+            await Task.Delay(50);
+        }
+        return false;
     }
 
     /// <summary>
