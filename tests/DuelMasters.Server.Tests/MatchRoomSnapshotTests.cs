@@ -101,6 +101,43 @@ public sealed class MatchRoomSnapshotTests
         Assert.Equal(1, restored.StateFor(DuelSide.Player2).BlocksAvailable);
     }
 
+    [Fact]
+    public void FailedSnapshotWriteRollsBackStateAndBlocksFurtherMutations()
+    {
+        var hostDeckId = Guid.NewGuid();
+        var joinerDeckId = Guid.NewGuid();
+        var deck = Enumerable.Range(0, 40)
+            .Select(i => new Card($"rollback-{i}", $"Rollback {i}", Civilization.Fire,
+                CardType.Creature, 1, 2000, "Test"))
+            .ToList();
+        List<Card>? LoadDeck(Guid id) =>
+            id == hostDeckId || id == joinerDeckId ? deck.Select(card => card.Clone()).ToList() : null;
+
+        var room = new MatchRoom("ROLLBK", "host-connection", "Host", hostDeckId, LoadDeck);
+        Assert.True(room.TryAddSecond("joiner-connection", "Joiner", joinerDeckId));
+        room.StartGame();
+        var committed = room.CapturePersistentSnapshot()!;
+        room.MarkSnapshotPersisted(committed);
+
+        Assert.True(room.Execute(game =>
+        {
+            game.StartTurn();
+            game.Draw();
+        }, out var error), error);
+        Assert.Equal("Main", room.StateFor(DuelSide.Player1).Phase);
+
+        // This is the same rollback/fail-closed path the hub uses when the
+        // durable snapshot update throws.
+        room.RollbackUnpersistedChanges();
+
+        var restored = room.StateFor(DuelSide.Player1);
+        Assert.True(room.IsPersistenceFaulted);
+        Assert.Equal("Untap", restored.Phase);
+        Assert.Equal(5, restored.Players[0].HandCount);
+        Assert.False(room.Execute(game => game.StartTurn(), out var blockedError));
+        Assert.Contains("could not be saved", blockedError);
+    }
+
     private static void PlayTurn(MatchRoom room)
     {
         Assert.True(room.Execute(game =>

@@ -41,11 +41,22 @@ public sealed class MatchRoom
     private readonly Func<Guid, List<Card>?>? _deckLoader;
     private bool _duelResultsRecordedForRound;
     private long _snapshotRevision;
+    private MatchRoomSnapshot? _lastDurableSnapshot;
+    private bool _persistenceFaulted;
+
+    internal SemaphoreSlim SnapshotPersistenceGate { get; } = new(1, 1);
 
     public bool Started => _game is not null;
     public bool RestoredFromSnapshot { get; private set; }
     public bool HasSecondPlayer => SideConnections.ContainsKey(DuelSide.Player2);
     public bool IsGameOver => _game is not null && _game.IsGameOver;
+    public bool IsPersistenceFaulted
+    {
+        get { lock (_gate) return _persistenceFaulted; }
+    }
+
+    public const string PersistenceFaultMessage =
+        "The match is paused because its latest action could not be saved. Rejoin after the server recovers.";
 
     /// <summary>Server-origin write guard: each finished round records its two
     /// <see cref="DuelResult" /> rows exactly once, then is re-armed at rematch.</summary>
@@ -113,6 +124,7 @@ public sealed class MatchRoom
             _pendingAttackerIndex = snapshot.PendingAttackerIndex,
             _pendingBlocksAvailable = snapshot.PendingBlocksAvailable,
             RestoredFromSnapshot = true,
+            _lastDurableSnapshot = snapshot,
         };
         room.SideNames[DuelSide.Player2] = joinerName;
         room.SideConnections[DuelSide.Player2] = snapshot.IsBotMatch
@@ -134,6 +146,47 @@ public sealed class MatchRoom
         lock (_gate)
         {
             _duelResultsRecordedForRound = true;
+        }
+    }
+
+    /// <summary>Remember a snapshot only after its database write has committed.</summary>
+    public void MarkSnapshotPersisted(MatchRoomSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        lock (_gate)
+        {
+            if (_lastDurableSnapshot is null || snapshot.Revision >= _lastDurableSnapshot.Revision)
+                _lastDurableSnapshot = snapshot;
+            _snapshotRevision = Math.Max(_snapshotRevision, snapshot.Revision);
+            _persistenceFaulted = false;
+        }
+    }
+
+    /// <summary>
+    /// Restore the last committed game state after a snapshot write fails, then
+    /// fail closed so later actions cannot build on an uncommitted state.
+    /// </summary>
+    public void RollbackUnpersistedChanges()
+    {
+        lock (_gate)
+        {
+            if (_lastDurableSnapshot is { } snapshot)
+            {
+                _game = DuelGame.RestoreSnapshot(snapshot.Game);
+                _pendingAttackerIndex = snapshot.PendingAttackerIndex;
+                _pendingBlocksAvailable = snapshot.PendingBlocksAvailable;
+                CurrentRoundId = snapshot.CurrentRoundId;
+                CurrentRoundNumber = snapshot.CurrentRoundNumber;
+                _duelResultsRecordedForRound = snapshot.DuelResultsRecordedForRound;
+                _snapshotRevision = snapshot.Revision;
+                _rematchRequested.Clear();
+                foreach (var request in snapshot.RematchRequested)
+                    _rematchRequested[request.Key] = request.Value;
+                Bot = snapshot.IsBotMatch
+                    ? new MatchBot(this, _game!.Player2, DuelSide.Player2)
+                    : null;
+            }
+            _persistenceFaulted = true;
         }
     }
 
@@ -277,6 +330,8 @@ public sealed class MatchRoom
     {
         lock (_gate)
         {
+            if (_persistenceFaulted)
+                return (false, PersistenceFaultMessage);
             if (_game is null)
                 return (false, "The match has not started yet.");
             if (!_game.IsGameOver)
@@ -324,6 +379,11 @@ public sealed class MatchRoom
     {
         lock (_gate)
         {
+            if (_persistenceFaulted)
+            {
+                error = PersistenceFaultMessage;
+                return false;
+            }
             if (_game is null)
             {
                 error = "The match has not started yet.";
@@ -351,7 +411,7 @@ public sealed class MatchRoom
     {
         lock (_gate)
         {
-            if (_game is null || _game.IsGameOver)
+            if (_persistenceFaulted || _game is null || _game.IsGameOver)
                 return false;
             var player = side == DuelSide.Player1 ? _game.Player1 : _game.Player2;
             _game.Surrender(player);
@@ -395,6 +455,8 @@ public sealed class MatchRoom
     {
         lock (_gate)
         {
+            if (_persistenceFaulted)
+                return (false, 0, PersistenceFaultMessage);
             if (_game is null)
                 return (false, 0, "The match has not started yet.");
             if (_game.IsGameOver)
@@ -431,6 +493,8 @@ public sealed class MatchRoom
     {
         lock (_gate)
         {
+            if (_persistenceFaulted)
+                return (false, PersistenceFaultMessage);
             if (_game is null)
                 return (false, "The match has not started yet.");
             if (_game.IsGameOver)
@@ -459,6 +523,8 @@ public sealed class MatchRoom
     {
         lock (_gate)
         {
+            if (_persistenceFaulted)
+                return (false, PersistenceFaultMessage);
             if (_game is null)
                 return (false, "The match has not started yet.");
             if (_game.IsGameOver)

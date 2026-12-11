@@ -380,7 +380,9 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         if (!room.SurrenderSide(mySide))
         {
-            await Clients.Caller.ReceiveActionError("The match has already ended.");
+            await Clients.Caller.ReceiveActionError(room.IsPersistenceFaulted
+                ? MatchRoom.PersistenceFaultMessage
+                : "The match has already ended.");
             return;
         }
 
@@ -1193,12 +1195,23 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         round.JoinerUserId = joinerUserId;
         round.JoinerDeckId = joinerDeckId;
         round.IsRanked = ranked;
-        if (room.CapturePersistentSnapshot() is { } snapshot)
+        var snapshot = room.CapturePersistentSnapshot();
+        if (snapshot is not null)
         {
             record.SnapshotJson = JsonSerializer.Serialize(snapshot);
             record.SnapshotRevision = snapshot.Revision;
         }
-        await db.SaveChangesAsync();
+        try
+        {
+            await db.SaveChangesAsync();
+            if (snapshot is not null)
+                room.MarkSnapshotPersisted(snapshot);
+        }
+        catch
+        {
+            room.RollbackUnpersistedChanges();
+            throw;
+        }
     }
 
     /// <summary>Persist the next round before publishing its first game state.</summary>
@@ -1224,12 +1237,23 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             StartedAtUtc = now,
             IsRanked = record.IsRanked,
         });
-        if (room.CapturePersistentSnapshot() is { } snapshot)
+        var snapshot = room.CapturePersistentSnapshot();
+        if (snapshot is not null)
         {
             record.SnapshotJson = JsonSerializer.Serialize(snapshot);
             record.SnapshotRevision = snapshot.Revision;
         }
-        await db.SaveChangesAsync();
+        try
+        {
+            await db.SaveChangesAsync();
+            if (snapshot is not null)
+                room.MarkSnapshotPersisted(snapshot);
+        }
+        catch
+        {
+            room.RollbackUnpersistedChanges();
+            throw;
+        }
     }
 
     /// <summary>
@@ -1239,18 +1263,47 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     /// </summary>
     private async Task PersistRoomSnapshotAsync(MatchRoom room)
     {
-        var snapshot = room.CapturePersistentSnapshot();
-        if (snapshot is null)
-            return;
+        await room.SnapshotPersistenceGate.WaitAsync();
+        try
+        {
+            if (room.IsPersistenceFaulted)
+                throw new InvalidOperationException(MatchRoom.PersistenceFaultMessage);
 
-        var json = JsonSerializer.Serialize(snapshot);
-        using var scope = _scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        await db.MatchRecords
-            .Where(m => m.Code == room.Code && m.SnapshotRevision < snapshot.Revision)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(m => m.SnapshotJson, json)
-                .SetProperty(m => m.SnapshotRevision, snapshot.Revision));
+            var snapshot = room.CapturePersistentSnapshot();
+            if (snapshot is null)
+                return;
+
+            try
+            {
+                var json = JsonSerializer.Serialize(snapshot);
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var updated = await db.MatchRecords
+                    .Where(m => m.Code == room.Code && m.SnapshotRevision < snapshot.Revision)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(m => m.SnapshotJson, json)
+                        .SetProperty(m => m.SnapshotRevision, snapshot.Revision));
+                if (updated == 0)
+                {
+                    var storedRevision = await db.MatchRecords
+                        .Where(m => m.Code == room.Code)
+                        .Select(m => (long?)m.SnapshotRevision)
+                        .SingleOrDefaultAsync();
+                    if (storedRevision is null || storedRevision < snapshot.Revision)
+                        throw new InvalidOperationException("The match snapshot was not persisted.");
+                }
+                room.MarkSnapshotPersisted(snapshot);
+            }
+            catch
+            {
+                room.RollbackUnpersistedChanges();
+                throw;
+            }
+        }
+        finally
+        {
+            room.SnapshotPersistenceGate.Release();
+        }
     }
 
     /// <summary>Load and validate a durable active-room snapshot after process restart.</summary>
