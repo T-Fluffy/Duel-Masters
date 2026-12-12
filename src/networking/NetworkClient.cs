@@ -24,6 +24,7 @@ public static class NetworkClient
     private static readonly ConcurrentQueue<string> WinnerQueue = new();
     private static readonly ConcurrentQueue<MatchInfo> JoinedQueue = new();
     private static readonly ConcurrentQueue<CardState> PeekQueue = new();
+    private static readonly ConcurrentQueue<string> RejoinErrorQueue = new();
     private static int _rejoinGate;
 
     public static bool IsConnected { get; private set; }
@@ -66,7 +67,13 @@ public static class NetworkClient
             if (!state.IsGameOver && state.TurnNumber == 1)
                 MatchEnded = false;
         });
-        connection.On<string>(DuelContract.Client.ReceiveActionError, error => ErrorQueue.Enqueue(error));
+        connection.On<string>(DuelContract.Client.ReceiveActionError, error =>
+        {
+            if (Volatile.Read(ref _rejoinGate) != 0)
+                RejoinErrorQueue.Enqueue(error);
+            else
+                ErrorQueue.Enqueue(error);
+        });
         connection.On<string>(DuelContract.Client.AnnounceWinner, winner =>
         {
             MatchEnded = true;
@@ -82,8 +89,7 @@ public static class NetworkClient
         {
             // SignalR resumes the same logical connection (new transport id). The
             // server still holds our seat, so reclaim it so pushes resume routing.
-            if (Interlocked.CompareExchange(ref _rejoinGate, 1, 0) == 0
-                && !string.IsNullOrEmpty(MatchCode) && !string.IsNullOrEmpty(YourSide))
+            if (!string.IsNullOrEmpty(MatchCode) && !string.IsNullOrEmpty(YourSide))
                 RejoinMatch(MatchCode, YourSide);
             return Task.CompletedTask;
         };
@@ -135,17 +141,94 @@ public static class NetworkClient
         });
 
     /// <summary>Return to a match the transport dropped, reclaiming the old seat.</summary>
-    public static void RejoinMatch(string code, string side) =>
+    public static void RejoinMatch(string code, string side)
+    {
+        if (Interlocked.CompareExchange(ref _rejoinGate, 1, 0) != 0)
+            return;
+
+        var connection = _connection;
+        if (connection is null)
+        {
+            Interlocked.Exchange(ref _rejoinGate, 0);
+            return;
+        }
+
         FireAndForget(async () =>
         {
-            var info = await _connection!.InvokeAsync<MatchInfo>(DuelContract.Hub.RejoinMatch, code, side);
-            if (info is null)
-                return;
-            MatchCode = info.MatchCode;
-            YourSide = info.YourSide;
-            Interlocked.Exchange(ref _rejoinGate, 0);
-            JoinedQueue.Enqueue(info);
+            Exception? lastException = null;
+            string? lastActionError = null;
+            try
+            {
+                // A transport can reconnect before the restarted hub/database is
+                // ready. Retry briefly while the logical connection stays alive.
+                for (var attempt = 0; attempt < 6; attempt++)
+                {
+                    if (!ReferenceEquals(_connection, connection)
+                        || connection.State != HubConnectionState.Connected)
+                        break;
+
+                    try
+                    {
+                        var info = await connection.InvokeAsync<MatchInfo?>(
+                            DuelContract.Hub.RejoinMatch, code, side);
+                        lastActionError = DrainRejoinErrors() ?? lastActionError;
+                        if (info is not null)
+                        {
+                            if (ReferenceEquals(_connection, connection)
+                                && string.Equals(MatchCode, code, StringComparison.Ordinal)
+                                && string.Equals(YourSide, side, StringComparison.Ordinal))
+                            {
+                                MatchCode = info.MatchCode;
+                                YourSide = info.YourSide;
+                                JoinedQueue.Enqueue(info);
+                            }
+                            return;
+                        }
+                        if (!ShouldRetryRejoin(lastActionError))
+                            break;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastException = ex;
+                        lastActionError = DrainRejoinErrors() ?? lastActionError;
+                    }
+
+                    if (attempt < 5
+                        && ReferenceEquals(_connection, connection)
+                        && connection.State == HubConnectionState.Connected)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(500 * (1 << attempt)));
+                    }
+                }
+
+                lastActionError = DrainRejoinErrors() ?? lastActionError;
+                if (!ReferenceEquals(_connection, connection))
+                    return;
+                ErrorQueue.Enqueue(lastActionError
+                    ?? (lastException is null
+                        ? "Unable to rejoin the match. Check the match code and try again."
+                        : $"Network error while rejoining: {lastException.Message}"));
+            }
+            finally
+            {
+                DrainRejoinErrors();
+                Interlocked.Exchange(ref _rejoinGate, 0);
+            }
         });
+    }
+
+    private static string? DrainRejoinErrors()
+    {
+        string? last = null;
+        while (RejoinErrorQueue.TryDequeue(out var error))
+            last = error;
+        return last;
+    }
+
+    private static bool ShouldRetryRejoin(string? actionError) =>
+        string.IsNullOrWhiteSpace(actionError)
+        || actionError.Contains("checkpoint cannot be verified", StringComparison.OrdinalIgnoreCase)
+        || actionError.Contains("still occupied", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Request a rematch of the finished match. True when this request
     /// actually restarted (vs-AI, or both human sides asked); false when still
