@@ -202,7 +202,16 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("That seat belongs to another player.");
             return null;
         }
-        if (string.Equals(occupiedId, Context.ConnectionId, StringComparison.Ordinal))
+        var alreadyOnConnection = string.Equals(occupiedId, Context.ConnectionId, StringComparison.Ordinal);
+        if (!alreadyOnConnection && LiveConnections.ContainsKey(occupiedId))
+        {
+            await Clients.Caller.ReceiveActionError("Your seat is still occupied by an active connection.");
+            return null;
+        }
+        if (!await EnsureRoomPersistenceReadyAsync(room))
+            return null;
+
+        if (alreadyOnConnection)
         {
             // Idempotent: already seated on this connection - just re-push the state.
             await BroadcastState(room);
@@ -214,12 +223,6 @@ public sealed class DuelHub : Hub<IDuelClientContract>
                 OpponentName = room.SideNames[sideKey == DuelSide.Player1 ? DuelSide.Player2 : DuelSide.Player1],
             };
         }
-        if (LiveConnections.ContainsKey(occupiedId))
-        {
-            await Clients.Caller.ReceiveActionError("Your seat is still occupied by an active connection.");
-            return null;
-        }
-
         room.Reseat(sideKey, Context.ConnectionId);
         await Groups.AddToGroupAsync(Context.ConnectionId, Group(code));
         await BroadcastState(room);
@@ -245,6 +248,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return false;
         }
+        if (!await EnsureRoomPersistenceReadyAsync(room))
+            return false;
         var (restarted, error) = room.RequestRematch(mySide);
         if (error is not null)
         {
@@ -377,6 +382,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
         if (room.IsBotSide(mySide))
+            return;
+        if (!await EnsureRoomPersistenceReadyAsync(room))
             return;
         if (!room.SurrenderSide(mySide))
         {
@@ -855,6 +862,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     private async Task<bool> RequireActiveSide(MatchRoom room, string mySide)
     {
+        if (!await EnsureRoomPersistenceReadyAsync(room))
+            return false;
         var activeSide = room.ActiveSide();
         if (activeSide is null || !string.Equals(mySide, activeSide, StringComparison.Ordinal))
         {
@@ -866,6 +875,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     private async Task<bool> RequireBlockDecisionSide(MatchRoom room, string mySide)
     {
+        if (!await EnsureRoomPersistenceReadyAsync(room))
+            return false;
         if (!room.HasPendingBlock)
         {
             await Clients.Caller.ReceiveActionError("There is no attack awaiting a blocker.");
@@ -882,6 +893,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     private async Task<bool> RequireShieldTriggerOwner(MatchRoom room, string mySide)
     {
+        if (!await EnsureRoomPersistenceReadyAsync(room))
+            return false;
         if (!room.IsShieldTriggerOwnerSide(mySide))
         {
             await Clients.Caller.ReceiveActionError("You have no Shield Trigger cards to play right now.");
@@ -935,6 +948,9 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("Your connection could not be matched to a player.");
             return;
         }
+
+        if (!await EnsureRoomPersistenceReadyAsync(room))
+            return;
 
         var activeSide = room.ActiveSide();
         if (activeSide is null || !string.Equals(mySide, activeSide, StringComparison.Ordinal))
@@ -1303,6 +1319,79 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         finally
         {
             room.SnapshotPersistenceGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Verify the last durable checkpoint after a storage failure. If the
+    /// database has a newer committed revision (an ambiguous write response),
+    /// restore that revision; otherwise rewrite the known-good checkpoint.
+    /// </summary>
+    private async Task RecoverRoomPersistenceAsync(MatchRoom room)
+    {
+        await room.SnapshotPersistenceGate.WaitAsync();
+        try
+        {
+            if (room.IsPersistenceFaulted)
+                await RecoverRoomPersistenceCoreAsync(room);
+        }
+        finally
+        {
+            room.SnapshotPersistenceGate.Release();
+        }
+    }
+
+    private async Task RecoverRoomPersistenceCoreAsync(MatchRoom room)
+    {
+        var checkpoint = room.LastDurableSnapshot
+            ?? throw new InvalidOperationException("The match has no durable checkpoint to recover.");
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var stored = await db.MatchRecords
+            .Where(m => m.Code == room.Code)
+            .Select(m => new { m.SnapshotJson, m.SnapshotRevision })
+            .SingleOrDefaultAsync();
+        if (stored?.SnapshotJson is null)
+            throw new InvalidOperationException("The durable match checkpoint is unavailable.");
+
+        var storedSnapshot = JsonSerializer.Deserialize<MatchRoomSnapshot>(stored.SnapshotJson)
+            ?? throw new InvalidOperationException("The durable match checkpoint is invalid.");
+        if (storedSnapshot.Version != MatchRoomSnapshot.CurrentVersion
+            || storedSnapshot.Revision != stored.SnapshotRevision)
+            throw new InvalidOperationException("The durable match checkpoint version or revision is invalid.");
+
+        if (storedSnapshot.Revision < checkpoint.Revision)
+        {
+            var json = JsonSerializer.Serialize(checkpoint);
+            var updated = await db.MatchRecords
+                .Where(m => m.Code == room.Code && m.SnapshotRevision < checkpoint.Revision)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(m => m.SnapshotJson, json)
+                    .SetProperty(m => m.SnapshotRevision, checkpoint.Revision));
+            if (updated != 1)
+                throw new InvalidOperationException("The last known-good match checkpoint could not be restored.");
+            storedSnapshot = checkpoint;
+        }
+
+        room.RestoreFromPersistedSnapshot(storedSnapshot);
+    }
+
+    /// <summary>Recover before accepting another action after a transient snapshot write failure.</summary>
+    private async Task<bool> EnsureRoomPersistenceReadyAsync(MatchRoom room)
+    {
+        if (!room.IsPersistenceFaulted)
+            return true;
+        try
+        {
+            await RecoverRoomPersistenceAsync(room);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await Clients.Caller.ReceiveActionError(
+                "The match is paused while its checkpoint cannot be verified. Retry after database recovery.");
+            return false;
         }
     }
 

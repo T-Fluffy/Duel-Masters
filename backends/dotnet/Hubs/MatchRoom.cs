@@ -56,7 +56,7 @@ public sealed class MatchRoom
     }
 
     public const string PersistenceFaultMessage =
-        "The match is paused because its latest action could not be saved. Rejoin after the server recovers.";
+        "The match is paused because its latest action could not be saved. Retry after database recovery.";
 
     /// <summary>Server-origin write guard: each finished round records its two
     /// <see cref="DuelResult" /> rows exactly once, then is re-armed at rematch.</summary>
@@ -162,6 +162,28 @@ public sealed class MatchRoom
         }
     }
 
+    /// <summary>Expose the last checkpoint known to have committed to the database.</summary>
+    public MatchRoomSnapshot? LastDurableSnapshot
+    {
+        get { lock (_gate) return _lastDurableSnapshot; }
+    }
+
+    /// <summary>Install a checkpoint that the caller has verified is durable.</summary>
+    public void RestoreFromPersistedSnapshot(MatchRoomSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.Version != MatchRoomSnapshot.CurrentVersion)
+            throw new InvalidOperationException($"Unsupported match-room snapshot version {snapshot.Version}.");
+        if (snapshot.CurrentRoundId == Guid.Empty || snapshot.CurrentRoundNumber < 1)
+            throw new InvalidOperationException("Match-room snapshot has invalid round metadata.");
+        lock (_gate)
+        {
+            ApplySnapshotState(snapshot);
+            _lastDurableSnapshot = snapshot;
+            _persistenceFaulted = false;
+        }
+    }
+
     /// <summary>
     /// Restore the last committed game state after a snapshot write fails, then
     /// fail closed so later actions cannot build on an uncommitted state.
@@ -171,23 +193,26 @@ public sealed class MatchRoom
         lock (_gate)
         {
             if (_lastDurableSnapshot is { } snapshot)
-            {
-                _game = DuelGame.RestoreSnapshot(snapshot.Game);
-                _pendingAttackerIndex = snapshot.PendingAttackerIndex;
-                _pendingBlocksAvailable = snapshot.PendingBlocksAvailable;
-                CurrentRoundId = snapshot.CurrentRoundId;
-                CurrentRoundNumber = snapshot.CurrentRoundNumber;
-                _duelResultsRecordedForRound = snapshot.DuelResultsRecordedForRound;
-                _snapshotRevision = snapshot.Revision;
-                _rematchRequested.Clear();
-                foreach (var request in snapshot.RematchRequested)
-                    _rematchRequested[request.Key] = request.Value;
-                Bot = snapshot.IsBotMatch
-                    ? new MatchBot(this, _game!.Player2, DuelSide.Player2)
-                    : null;
-            }
+                ApplySnapshotState(snapshot);
             _persistenceFaulted = true;
         }
+    }
+
+    private void ApplySnapshotState(MatchRoomSnapshot snapshot)
+    {
+        _game = DuelGame.RestoreSnapshot(snapshot.Game);
+        _pendingAttackerIndex = snapshot.PendingAttackerIndex;
+        _pendingBlocksAvailable = snapshot.PendingBlocksAvailable;
+        CurrentRoundId = snapshot.CurrentRoundId;
+        CurrentRoundNumber = snapshot.CurrentRoundNumber;
+        _duelResultsRecordedForRound = snapshot.DuelResultsRecordedForRound;
+        _snapshotRevision = snapshot.Revision;
+        _rematchRequested.Clear();
+        foreach (var request in snapshot.RematchRequested)
+            _rematchRequested[request.Key] = request.Value;
+        Bot = snapshot.IsBotMatch
+            ? new MatchBot(this, _game.Player2, DuelSide.Player2)
+            : null;
     }
 
     private readonly Dictionary<string, Guid?> _sideUserIds = new();

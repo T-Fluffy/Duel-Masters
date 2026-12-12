@@ -136,6 +136,13 @@ public sealed class MatchRoomSnapshotTests
         Assert.Equal(5, restored.Players[0].HandCount);
         Assert.False(room.Execute(game => game.StartTurn(), out var blockedError));
         Assert.Contains("could not be saved", blockedError);
+
+        // Simulate the hub verifying that the database is reachable and still
+        // contains the committed checkpoint, then prove actions can resume.
+        room.RestoreFromPersistedSnapshot(committed);
+        Assert.False(room.IsPersistenceFaulted);
+        Assert.True(room.Execute(game => game.StartTurn(), out var recoveredError), recoveredError);
+        Assert.Equal("Draw", room.StateFor(DuelSide.Player1).Phase);
     }
 
     private static void PlayTurn(MatchRoom room)

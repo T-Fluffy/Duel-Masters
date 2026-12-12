@@ -21,8 +21,8 @@
 //   E2E_PASSWORD    test-user password (default: random per run; the harness
 //                   always registers a brand-new account, so no static value
 //                   is needed or committed)
-//   E2E_ONLY_PROCESS_RESTART=1 runs only the Docker-backed crash-recovery
-//                   scenario and restarts the duel-masters-server container.
+//   E2E_ONLY_PROCESS_RESTART=1 runs only the Docker-backed persistence-failure
+//                   and crash-recovery scenario; it restarts the server container.
 //
 // Exit code 0 on PASS, 1 on FAIL.
 using System;
@@ -804,9 +804,9 @@ internal static class Program
     }
 
     /// <summary>
-    /// Opt-in destructive integration check: persists a live match, restarts only
-    /// the Docker server container, reclaims both authenticated seats, continues
-    /// play, and verifies the recovered round still finalizes exactly once.
+    /// Opt-in integration check: rejects one snapshot update, verifies the room
+    /// rolls back and resumes after database recovery, then restarts only the
+    /// Docker server container and checks authenticated seat recovery/idempotency.
     /// </summary>
     private static async Task RunProcessRestartRecoveryScenarioAsync(HttpClient http)
     {
@@ -841,11 +841,35 @@ internal static class Program
         if (!await WaitForStateAsync(host, 10) || !await WaitForStateAsync(joiner, 10))
             throw new InvalidOperationException("Restart scenario did not receive initial states.");
 
-        // Move beyond game setup so the persisted state has a non-initial phase.
+        // Make one checkpoint update fail at the database, then clear the fault
+        // and retry. The retry must recover the committed state without a server
+        // restart; otherwise the first failed action may have remained in memory.
+        await InstallSnapshotFailureTriggerAsync(host.MatchCode!);
+        var failedAction = false;
+        try
+        {
+            await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn);
+        }
+        catch (Exception ex)
+        {
+            failedAction = true;
+            Info($"injected snapshot failure returned to caller ({ex.GetType().Name})");
+        }
+        finally
+        {
+            await RemoveSnapshotFailureTriggerAsync();
+        }
+        if (!failedAction)
+            throw new InvalidOperationException("Injected snapshot failure did not reject the action.");
+        if (host.Latest?.Phase != "Untap")
+            throw new InvalidOperationException("The failed StartTurn was broadcast instead of being rolled back.");
+
         var generation = host.LastStateGen;
         await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn);
-        if (!await WaitForGenerationAsync(host, generation, 10))
-            throw new InvalidOperationException("StartTurn state was not broadcast before restart.");
+        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Draw")
+            throw new InvalidOperationException(
+                $"Match did not recover and accept a retry after database recovery (phase={host.Latest?.Phase}, errors={string.Join("; ", host.Errors)}).");
+
         generation = host.LastStateGen;
         await host.Conn.InvokeAsync(DuelContract.Hub.Draw);
         if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Main")
@@ -988,6 +1012,58 @@ internal static class Program
             await Task.Delay(300);
         }
         throw new TimeoutException("Restarted server did not become healthy within 45 seconds.");
+    }
+
+    private static async Task InstallSnapshotFailureTriggerAsync(string matchCode)
+    {
+        var sql = $"""
+            CREATE OR REPLACE FUNCTION duel_e2e_reject_snapshot_write() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW."Code" = '{matchCode}' AND NEW."SnapshotRevision" > OLD."SnapshotRevision" THEN
+                    RAISE EXCEPTION 'Injected snapshot write failure for E2E';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            DROP TRIGGER IF EXISTS duel_e2e_reject_snapshot_write ON "MatchRecords";
+            CREATE TRIGGER duel_e2e_reject_snapshot_write
+            BEFORE UPDATE ON "MatchRecords"
+            FOR EACH ROW EXECUTE FUNCTION duel_e2e_reject_snapshot_write();
+            """;
+        await RunPsqlAsync(sql);
+        Info("installed a temporary PostgreSQL trigger to reject this room's snapshot update");
+    }
+
+    private static async Task RemoveSnapshotFailureTriggerAsync()
+    {
+        await RunPsqlAsync("""
+            DROP TRIGGER IF EXISTS duel_e2e_reject_snapshot_write ON "MatchRecords";
+            DROP FUNCTION IF EXISTS duel_e2e_reject_snapshot_write();
+            """);
+        Info("removed the temporary PostgreSQL snapshot-failure trigger");
+    }
+
+    private static async Task RunPsqlAsync(string sql)
+    {
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = "docker",
+            Arguments = "exec -i duel-masters-db psql -U duel -d duelmasters -v ON_ERROR_STOP=1",
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        }) ?? throw new InvalidOperationException("Could not start Docker for the PostgreSQL failure-injection test.");
+        var outputTask = process.StandardOutput.ReadToEndAsync();
+        var errorTask = process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(sql);
+        process.StandardInput.Close();
+        await process.WaitForExitAsync();
+        var output = await outputTask;
+        var error = await errorTask;
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"PostgreSQL failure-injection command failed: {error}{output}");
     }
 
     private static async Task<bool> WaitForGenerationAsync(Bot bot, long generation, int timeoutSec)
