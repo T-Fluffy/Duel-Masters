@@ -624,7 +624,12 @@ internal static class Program
     /// requested number of its own turns, the game ends, or the timeout expires.
     /// Returns false only when the loop expired without reaching the turn target.
     /// </summary>
-    private static async Task<bool> DriveScriptedTurnsAsync(Bot host, Bot joiner, int targetJoinerTurns, int timeoutSec)
+    private static async Task<bool> DriveScriptedTurnsAsync(
+        Bot host,
+        Bot joiner,
+        int targetJoinerTurns,
+        int timeoutSec,
+        bool stopOnPendingBlock = false)
     {
         var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
         while (DateTime.UtcNow < deadline)
@@ -638,12 +643,14 @@ internal static class Program
             }
             Track(host, sA);
             Track(joiner, sB);
-            if (joiner.MaxTurnSeen >= targetJoinerTurns)
+            if (stopOnPendingBlock && sA.AttackPending)
+                return true;
+            if (!stopOnPendingBlock && joiner.MaxTurnSeen >= targetJoinerTurns)
                 return true;
             if (sA.IsGameOver || sB.IsGameOver)
             {
                 Info($"scripted play hit game over before the turn target (turn {sA.TurnNumber})");
-                return true;
+                return !stopOnPendingBlock;
             }
 
             if (sA.ShieldTriggerOwnerSide is { } ownerSide)
@@ -663,6 +670,13 @@ internal static class Program
                     await Task.Delay(200);
                     continue;
                 }
+            }
+            if (sA.AttackDecisionWindowActive)
+            {
+                var decisionOwner = sA.AttackDecisionOwnerSide == host.Side ? host : joiner;
+                await TryInvoke(decisionOwner, DuelContract.Hub.AttackDecisionDecline);
+                await Task.Delay(200);
+                continue;
             }
 
             var defender = sA.ActiveSide == host.Side ? joiner : host;
@@ -824,8 +838,19 @@ internal static class Program
         var hostDeckId = await CreateDeckAsync(hostAuth, "E2E Restart Host", HostDeck);
         var joinerDeckId = await CreateDeckAsync(joinerAuth, "E2E Restart Joiner", JoinerDeck);
 
-        var host = new Bot { Name = "E2E_RestartHost", Conn = NewConnection(hostToken) };
-        var joiner = new Bot { Name = "E2E_RestartJoiner", Conn = NewConnection(joinerToken) };
+        var host = new Bot
+        {
+            Name = "E2E_RestartHost",
+            Conn = NewConnection(hostToken),
+            HasDecisionTargets = true,
+            CraftedDeck = HostDeck,
+        };
+        var joiner = new Bot
+        {
+            Name = "E2E_RestartJoiner",
+            Conn = NewConnection(joinerToken),
+            CraftedDeck = JoinerDeck,
+        };
         Wire(host);
         Wire(joiner);
         await host.Conn.StartAsync();
@@ -875,12 +900,21 @@ internal static class Program
         if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Main")
             throw new InvalidOperationException("Draw state was not broadcast before restart.");
 
+        // Drive until a live Blocker window is open so the restart tests room-
+        // level pending-attacker state as well as ordinary game state.
+        if (!await DriveScriptedTurnsAsync(host, joiner, int.MaxValue, 60, stopOnPendingBlock: true)
+            || host.Latest is not { AttackPending: true })
+            throw new InvalidOperationException("The scripted match did not open a blocker window in time.");
+
+        var pendingState = host.Latest!;
         var savedTurn = host.Latest!.TurnNumber;
         var savedPhase = host.Latest.Phase;
         var savedActiveSide = host.Latest.ActiveSide;
+        var savedAttackerIndex = pendingState.AttackPendingAttackerIndex;
+        var savedBlocksAvailable = pendingState.BlocksAvailable;
         var savedHostHandCount = host.Latest.Players.Single(p => p.Side == host.Side).HandCount;
         var savedHostDeckCount = host.Latest.Players.Single(p => p.Side == host.Side).DeckCount;
-        Info($"restarting server with match {host.MatchCode} at turn {savedTurn}, phase {savedPhase}");
+        Info($"restarting server with match {host.MatchCode} at turn {savedTurn}, phase {savedPhase}, pending block");
 
         await host.Conn.StopAsync();
         await joiner.Conn.StopAsync();
@@ -914,18 +948,24 @@ internal static class Program
             var own = state.Players.Single(p => p.Side == recovered.Side);
             if (state.TurnNumber != savedTurn || state.Phase != savedPhase || state.ActiveSide != savedActiveSide)
                 Failure($"{recovered.Name} recovered turn/phase mismatch: turn {state.TurnNumber}, phase {state.Phase}");
+            if (!state.AttackPending
+                || state.AttackPendingAttackerIndex != savedAttackerIndex
+                || state.BlocksAvailable != savedBlocksAvailable)
+                Failure($"{recovered.Name} did not recover the pending blocker decision");
             if (recovered == host && (own.HandCount != savedHostHandCount || own.DeckCount != savedHostDeckCount))
                 Failure("host's hand/deck counts changed across process restart");
         }
 
-        generation = host.LastStateGen;
-        await host.Conn.InvokeAsync(DuelContract.Hub.EndMainPhase);
-        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "End")
-            throw new InvalidOperationException("Recovered match did not accept the next host action.");
-        generation = host.LastStateGen;
-        await host.Conn.InvokeAsync(DuelContract.Hub.EndTurn);
-        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.ActiveSide != joiner.Side)
-            throw new InvalidOperationException("Recovered match did not advance to the other seat.");
+        var defender = savedActiveSide == host.Side ? joiner : host;
+        var hostGeneration = host.LastStateGen;
+        var joinerGeneration = joiner.LastStateGen;
+        if (!await HandleBlockDecision(defender, defender.Latest!))
+            throw new InvalidOperationException("Recovered pending block could not be answered.");
+        if (!await WaitForGenerationAsync(host, hostGeneration, 10)
+            || !await WaitForGenerationAsync(joiner, joinerGeneration, 10)
+            || host.Latest?.AttackPending == true
+            || joiner.Latest?.AttackPending == true)
+            throw new InvalidOperationException("Recovered pending block did not resolve.");
 
         await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender);
         var finishedBy = DateTime.UtcNow.AddSeconds(15);
