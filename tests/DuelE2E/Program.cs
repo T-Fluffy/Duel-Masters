@@ -54,6 +54,7 @@ internal sealed class Bot
     public DateTime LastEvent { get; set; } = DateTime.MinValue;
     public DuelGameState? Latest { get; set; }
     public volatile int StateCount;
+    public TaskCompletionSource<MatchInfo?>? RejoinCompletion { get; set; }
     public int MaxTurnSeen;
     public bool PassBlockUsed;
     public bool BlockUsed;
@@ -916,27 +917,18 @@ internal static class Program
         var savedHostDeckCount = host.Latest.Players.Single(p => p.Side == host.Side).DeckCount;
         Info($"restarting server with match {host.MatchCode} at turn {savedTurn}, phase {savedPhase}, pending block");
 
-        await host.Conn.StopAsync();
-        await joiner.Conn.StopAsync();
-        await host.Conn.DisposeAsync();
-        await joiner.Conn.DisposeAsync();
-        await RestartServerContainerAsync();
-
+        EnableAutomaticRejoin(host);
+        EnableAutomaticRejoin(joiner);
         host.Latest = null;
         host.LastStateGen = 0;
         host.StateCount = 0;
-        host.Conn = NewConnection(hostToken);
-        Wire(host);
         joiner.Latest = null;
         joiner.LastStateGen = 0;
         joiner.StateCount = 0;
-        joiner.Conn = NewConnection(joinerToken);
-        Wire(joiner);
-        await host.Conn.StartAsync();
-        await joiner.Conn.StartAsync();
+        await RestartServerContainerAsync();
 
-        var hostRejoin = await RejoinAfterRestartAsync(host);
-        var joinerRejoin = await RejoinAfterRestartAsync(joiner);
+        var hostRejoin = await host.RejoinCompletion!.Task.WaitAsync(TimeSpan.FromSeconds(40));
+        var joinerRejoin = await joiner.RejoinCompletion!.Task.WaitAsync(TimeSpan.FromSeconds(40));
         if (hostRejoin is null || joinerRejoin is null)
             throw new InvalidOperationException("An authenticated seat could not rejoin after process restart.");
         if (!await WaitForStateAsync(host, 10) || !await WaitForStateAsync(joiner, 10))
@@ -1012,6 +1004,30 @@ internal static class Program
             await Task.Delay(250);
         }
         return null;
+    }
+
+    private static void EnableAutomaticRejoin(Bot bot)
+    {
+        bot.RejoinCompletion = new TaskCompletionSource<MatchInfo?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        bot.Conn.Reconnected += connectionId =>
+        {
+            _ = RejoinAfterTransportRecoveryAsync(bot);
+            return Task.CompletedTask;
+        };
+    }
+
+    private static async Task RejoinAfterTransportRecoveryAsync(Bot bot)
+    {
+        try
+        {
+            var rejoin = await RejoinAfterRestartAsync(bot);
+            bot.RejoinCompletion?.TrySetResult(rejoin);
+        }
+        catch (Exception ex)
+        {
+            bot.RejoinCompletion?.TrySetException(ex);
+        }
     }
 
     private static async Task RestartServerContainerAsync()
