@@ -466,7 +466,7 @@ internal static class Program
             return;
         }
         Info("surrender match started; Player2 resigns...");
-        await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender);
+        await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender, Guid.NewGuid().ToString("N"));
 
         string? winner = null;
         var deadline = DateTime.UtcNow.AddSeconds(30);
@@ -870,11 +870,12 @@ internal static class Program
         // Make one checkpoint update fail at the database, then clear the fault
         // and retry. The retry must recover the committed state without a server
         // restart; otherwise the first failed action may have remained in memory.
+        var stableStartTurnId = Guid.NewGuid().ToString("N");
         await InstallSnapshotFailureTriggerAsync(host.MatchCode!);
         var failedAction = false;
         try
         {
-            await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn);
+            await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn, stableStartTurnId);
         }
         catch (Exception ex)
         {
@@ -891,15 +892,26 @@ internal static class Program
             throw new InvalidOperationException("The failed StartTurn was broadcast instead of being rolled back.");
 
         var generation = host.LastStateGen;
-        await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn);
+        await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn, stableStartTurnId);
         if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Draw")
             throw new InvalidOperationException(
                 $"Match did not recover and accept a retry after database recovery (phase={host.Latest?.Phase}, errors={string.Join("; ", host.Errors)}).");
 
         generation = host.LastStateGen;
-        await host.Conn.InvokeAsync(DuelContract.Hub.Draw);
+        await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn, stableStartTurnId);
+        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Draw")
+            throw new InvalidOperationException("Retrying a committed action ID applied the action more than once.");
+
+        generation = host.LastStateGen;
+        var drawActionId = Guid.NewGuid().ToString("N");
+        await host.Conn.InvokeAsync(DuelContract.Hub.Draw, drawActionId);
         if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Main")
             throw new InvalidOperationException("Draw state was not broadcast before restart.");
+
+        generation = host.LastStateGen;
+        await host.Conn.InvokeAsync(DuelContract.Hub.Draw, drawActionId);
+        if (!await WaitForGenerationAsync(host, generation, 10) || host.Latest?.Phase != "Main")
+            throw new InvalidOperationException("Retrying the committed Draw action applied it a second time.");
 
         // Drive until a live Blocker window is open so the restart tests room-
         // level pending-attacker state as well as ordinary game state.
@@ -948,6 +960,14 @@ internal static class Program
                 Failure("host's hand/deck counts changed across process restart");
         }
 
+        generation = host.LastStateGen;
+        await host.Conn.InvokeAsync(DuelContract.Hub.StartTurn, stableStartTurnId);
+        if (!await WaitForGenerationAsync(host, generation, 10))
+            throw new InvalidOperationException("The restored action retry did not return a state.");
+        var duplicateState = host.Latest;
+        if (duplicateState is not { AttackPending: true } || duplicateState.TurnNumber != savedTurn)
+            throw new InvalidOperationException("The committed action ID was not deduplicated after process restore.");
+
         var defender = savedActiveSide == host.Side ? joiner : host;
         var hostGeneration = host.LastStateGen;
         var joinerGeneration = joiner.LastStateGen;
@@ -959,7 +979,8 @@ internal static class Program
             || joiner.Latest?.AttackPending == true)
             throw new InvalidOperationException("Recovered pending block did not resolve.");
 
-        await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender);
+        var recoveredSurrenderId = Guid.NewGuid().ToString("N");
+        await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender, recoveredSurrenderId);
         var finishedBy = DateTime.UtcNow.AddSeconds(15);
         while (DateTime.UtcNow < finishedBy && host.Latest is not { IsGameOver: true })
             await Task.Delay(100);
@@ -973,7 +994,7 @@ internal static class Program
         else
             Info($"process recovery passed: both seats resumed and one result per user persisted ({host.MatchCode})");
 
-        await host.Conn.InvokeAsync(DuelContract.Hub.Surrender); // A duplicate terminal action must not add results.
+        await joiner.Conn.InvokeAsync(DuelContract.Hub.Surrender, recoveredSurrenderId);
         var hostResultsAfterDuplicate = await CountRecentResultsForMatchAsync(hostAuth, host.MatchCode!);
         var joinerResultsAfterDuplicate = await CountRecentResultsForMatchAsync(joinerAuth, host.MatchCode!);
         if (hostResultsAfterDuplicate != 1 || joinerResultsAfterDuplicate != 1)
@@ -1267,7 +1288,7 @@ internal static class Program
 
         // Finish the second round by surrendering, then verify the same room
         // code now has two distinct persisted round results.
-        await host.Conn.InvokeAsync(DuelContract.Hub.Surrender);
+        await host.Conn.InvokeAsync(DuelContract.Hub.Surrender, Guid.NewGuid().ToString("N"));
         var secondRoundDeadline = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < secondRoundDeadline && host.Latest is not { IsGameOver: true })
             await Task.Delay(100);
@@ -1379,7 +1400,8 @@ internal static class Program
         tokens.Reverse();
         try
         {
-            await owner.Conn.InvokeCoreAsync(DuelContract.Hub.SubmitScryOrder, new object[] { tokens });
+            await owner.Conn.InvokeCoreAsync(DuelContract.Hub.SubmitScryOrder,
+                new object[] { tokens, Guid.NewGuid().ToString("N") });
             owner.LastEvent = DateTime.UtcNow;
         }
         catch (Exception ex)
@@ -1465,7 +1487,8 @@ internal static class Program
                     CardState? peeked;
                     try
                     {
-                        peeked = await b.Conn.InvokeAsync<CardState?>(DuelContract.Hub.ActivateTapAbilityShield, aIdx, 0);
+                        peeked = await b.Conn.InvokeAsync<CardState?>(
+                            DuelContract.Hub.ActivateTapAbilityShield, aIdx, 0, Guid.NewGuid().ToString("N"));
                         b.LastEvent = DateTime.UtcNow;
                     }
                     catch (Exception ex)
@@ -1683,7 +1706,10 @@ internal static class Program
     {
         try
         {
-            await b.Conn.InvokeCoreAsync(method, args);
+            var invocationArgs = args
+                .Concat(new object?[] { Guid.NewGuid().ToString("N") })
+                .ToArray();
+            await b.Conn.InvokeCoreAsync(method, invocationArgs);
             b.LastEvent = DateTime.UtcNow;
             return true;
         }

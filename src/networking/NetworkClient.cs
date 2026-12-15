@@ -276,9 +276,11 @@ public static class NetworkClient
     /// </summary>
     public static void ActivateTapAbilityShield(int creatureIndex, int shieldIndex)
     {
+        var actionId = Guid.NewGuid().ToString("N");
         FireAndForget(async () =>
         {
-            var peeked = await _connection!.InvokeAsync<CardState?>(DuelContract.Hub.ActivateTapAbilityShield, creatureIndex, shieldIndex);
+            var peeked = await _connection!.InvokeAsync<CardState?>(
+                DuelContract.Hub.ActivateTapAbilityShield, creatureIndex, shieldIndex, actionId);
             if (peeked is not null)
                 PeekQueue.Enqueue(peeked);
         });
@@ -330,8 +332,54 @@ public static class NetworkClient
 
     // ------------------------------------------------------------- helpers
 
-    private static void Invoke(string method, params object?[] args) =>
-        FireAndForget(async () => await _connection!.InvokeCoreAsync(method, args));
+    private static void Invoke(string method, params object?[] args)
+    {
+        var actionId = Guid.NewGuid().ToString("N");
+        FireAndForget(() => InvokeActionWithRetryAsync(method, args, actionId));
+    }
+
+    private static async Task InvokeActionWithRetryAsync(string method, object?[] args, string actionId)
+    {
+        var connection = _connection ?? throw new InvalidOperationException("The duel connection is unavailable.");
+        var invocationArgs = new object?[args.Length + 1];
+        Array.Copy(args, invocationArgs, args.Length);
+        invocationArgs[^1] = actionId;
+
+        Exception? lastException = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0)
+                await WaitForActionConnectionAsync(connection);
+            try
+            {
+                await connection.InvokeCoreAsync(method, invocationArgs);
+                return;
+            }
+            catch (Exception ex)
+            {
+                lastException = ex;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Action '{method}' did not complete after retrying with the same action ID.",
+            lastException);
+    }
+
+    private static async Task WaitForActionConnectionAsync(HubConnection connection)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (!ReferenceEquals(_connection, connection))
+                throw new InvalidOperationException("The duel connection changed while retrying an action.");
+            if (connection.State == HubConnectionState.Connected
+                && Volatile.Read(ref _rejoinGate) == 0)
+                return;
+            await Task.Delay(100);
+        }
+        throw new TimeoutException("The duel connection did not recover in time to retry the action.");
+    }
 
     private static async void FireAndForget(Func<Task> op)
     {

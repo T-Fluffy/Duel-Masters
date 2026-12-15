@@ -19,4 +19,5 @@ public sealed class MatchRoomSnapshot
     public bool DuelResultsRecordedForRound { get; set; }
     public bool IsBotMatch { get; set; }
     public Dictionary<string, bool> RematchRequested { get; set; } = new();
+    public string[] ProcessedActionKeys { get; set; } = Array.Empty<string>();
 }

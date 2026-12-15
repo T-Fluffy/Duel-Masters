@@ -145,6 +145,45 @@ public sealed class MatchRoomSnapshotTests
         Assert.Equal("Draw", room.StateFor(DuelSide.Player1).Phase);
     }
 
+    [Fact]
+    public void RetriedActionIdIsIgnoredAfterPersistAndRestore()
+    {
+        var hostDeckId = Guid.NewGuid();
+        var joinerDeckId = Guid.NewGuid();
+        var deck = Enumerable.Range(0, 40)
+            .Select(i => new Card($"action-{i}", $"Action {i}", Civilization.Fire,
+                CardType.Creature, 1, 2000, "Test"))
+            .ToList();
+        List<Card>? LoadDeck(Guid id) =>
+            id == hostDeckId || id == joinerDeckId ? deck.Select(card => card.Clone()).ToList() : null;
+
+        var room = new MatchRoom("ACT123", "host-connection", "Host", hostDeckId, LoadDeck);
+        Assert.True(room.TryAddSecond("joiner-connection", "Joiner", joinerDeckId));
+        room.StartGame();
+        var initial = room.CapturePersistentSnapshot()!;
+        room.MarkSnapshotPersisted(initial);
+
+        const string actionId = "stable-client-action-01";
+        Assert.True(room.Execute(DuelSide.Player1, actionId, game => game.StartTurn(), out var firstError), firstError);
+        Assert.True(room.Execute(DuelSide.Player1, actionId, game => game.Draw(), out var retryError), retryError);
+        Assert.Equal("Draw", room.StateFor(DuelSide.Player1).Phase);
+
+        var snapshot = room.CapturePersistentSnapshot()!;
+        var restored = MatchRoom.Restore(
+            room.Code,
+            "Host",
+            Guid.NewGuid(),
+            hostDeckId,
+            "Joiner",
+            Guid.NewGuid(),
+            joinerDeckId,
+            JsonSerializer.Deserialize<MatchRoomSnapshot>(JsonSerializer.Serialize(snapshot))!,
+            LoadDeck);
+        Assert.True(restored.Execute(DuelSide.Player1, actionId, game => game.Draw(), out var restoredRetryError),
+            restoredRetryError);
+        Assert.Equal("Draw", restored.StateFor(DuelSide.Player1).Phase);
+    }
+
     private static void PlayTurn(MatchRoom room)
     {
         Assert.True(room.Execute(game =>

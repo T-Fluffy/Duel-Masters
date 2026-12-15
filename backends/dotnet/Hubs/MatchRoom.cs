@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using DuelMasters.Domain;
 using DuelMasters.Domain.Ai;
@@ -43,6 +44,7 @@ public sealed class MatchRoom
     private long _snapshotRevision;
     private MatchRoomSnapshot? _lastDurableSnapshot;
     private bool _persistenceFaulted;
+    private readonly HashSet<string> _processedActionKeys = new(StringComparer.Ordinal);
 
     internal SemaphoreSlim SnapshotPersistenceGate { get; } = new(1, 1);
 
@@ -91,6 +93,7 @@ public sealed class MatchRoom
                 DuelResultsRecordedForRound = _duelResultsRecordedForRound,
                 IsBotMatch = IsBotSide(DuelSide.Player2),
                 RematchRequested = new Dictionary<string, bool>(_rematchRequested),
+                ProcessedActionKeys = _processedActionKeys.ToArray(),
             };
         }
     }
@@ -134,6 +137,7 @@ public sealed class MatchRoom
         room._sideUserIds[DuelSide.Player2] = joinerUserId;
         foreach (var request in snapshot.RematchRequested)
             room._rematchRequested[request.Key] = request.Value;
+        room._processedActionKeys.UnionWith(snapshot.ProcessedActionKeys);
         if (snapshot.IsBotMatch)
             room.Bot = new MatchBot(room, room._game!.Player2, DuelSide.Player2);
         return room;
@@ -210,6 +214,8 @@ public sealed class MatchRoom
         _rematchRequested.Clear();
         foreach (var request in snapshot.RematchRequested)
             _rematchRequested[request.Key] = request.Value;
+        _processedActionKeys.Clear();
+        _processedActionKeys.UnionWith(snapshot.ProcessedActionKeys);
         Bot = snapshot.IsBotMatch
             ? new MatchBot(this, _game.Player2, DuelSide.Player2)
             : null;
@@ -339,6 +345,7 @@ public sealed class MatchRoom
         _pendingAttackerIndex = null;
         _pendingBlocksAvailable = 0;
         _rematchRequested.Clear();
+        _processedActionKeys.Clear();
         _duelResultsRecordedForRound = false;
         Bot = IsBotSide(DuelSide.Player2) ? new MatchBot(this, p2, DuelSide.Player2) : null;
     }
@@ -401,6 +408,14 @@ public sealed class MatchRoom
     /// success, or false (with the message) when the action was illegal.
     /// </summary>
     public bool Execute(Action<DuelGame> action, out string? error)
+        => Execute(null, null, action, out error);
+
+    /// <summary>
+    /// Apply a player action once per side and round. The receipt is included in
+    /// the next durable room snapshot, so a client retry after a lost response
+    /// resumes the current state without applying the mutation twice.
+    /// </summary>
+    public bool Execute(string? side, string? actionId, Action<DuelGame> action, out string? error)
     {
         lock (_gate)
         {
@@ -414,9 +429,18 @@ public sealed class MatchRoom
                 error = "The match has not started yet.";
                 return false;
             }
+            if (!TryGetActionKey(side, actionId, out var actionKey, out error))
+                return false;
+            if (actionKey is not null && _processedActionKeys.Contains(actionKey))
+            {
+                error = null;
+                return true;
+            }
             try
             {
                 action(_game);
+                if (actionKey is not null)
+                    _processedActionKeys.Add(actionKey);
                 error = null;
                 return true;
             }
@@ -428,18 +452,64 @@ public sealed class MatchRoom
         }
     }
 
+    private static bool TryGetActionKey(string? side, string? actionId, out string? actionKey, out string? error)
+    {
+        actionKey = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(actionId))
+            return true; // Compatibility for older clients that do not send an action ID.
+        if (actionId.Length > 64 || side is not (DuelSide.Player1 or DuelSide.Player2))
+        {
+            error = "The action identifier or player side is invalid.";
+            return false;
+        }
+        actionKey = side + ":" + actionId;
+        return true;
+    }
+
+    /// <summary>Check the durable/current round receipt before applying turn or window checks.</summary>
+    public bool WasActionProcessed(string side, string? actionId)
+    {
+        if (!TryGetActionKey(side, actionId, out var actionKey, out _)
+            || actionKey is null)
+            return false;
+        lock (_gate)
+            return _processedActionKeys.Contains(actionKey);
+    }
+
     /// <summary>
     /// The given side resigns: the engine records the opponent as winner.
     /// Returns false when there is no live game or it already ended.
     /// </summary>
     public bool SurrenderSide(string side)
+        => SurrenderSide(side, null, out _);
+
+    public bool SurrenderSide(string side, string? actionId, out string? error)
     {
         lock (_gate)
         {
-            if (_persistenceFaulted || _game is null || _game.IsGameOver)
+            if (_persistenceFaulted)
+            {
+                error = PersistenceFaultMessage;
                 return false;
+            }
+            if (!TryGetActionKey(side, actionId, out var actionKey, out error))
+                return false;
+            if (actionKey is not null && _processedActionKeys.Contains(actionKey))
+            {
+                error = null;
+                return true;
+            }
+            if (_game is null || _game.IsGameOver)
+            {
+                error = "The match has already ended.";
+                return false;
+            }
             var player = side == DuelSide.Player1 ? _game.Player1 : _game.Player2;
             _game.Surrender(player);
+            if (actionKey is not null)
+                _processedActionKeys.Add(actionKey);
+            error = null;
             return true;
         }
     }
@@ -477,6 +547,12 @@ public sealed class MatchRoom
     /// instead of resolving immediately. Returns true when the action was accepted.
     /// </summary>
     public (bool Ok, int BlocksAvailable, string? Error) DeclarePlayerAttack(int attackerIndex)
+        => DeclarePlayerAttack(null, null, attackerIndex);
+
+    public (bool Ok, int BlocksAvailable, string? Error) DeclarePlayerAttack(
+        string? side,
+        string? actionId,
+        int attackerIndex)
     {
         lock (_gate)
         {
@@ -484,6 +560,10 @@ public sealed class MatchRoom
                 return (false, 0, PersistenceFaultMessage);
             if (_game is null)
                 return (false, 0, "The match has not started yet.");
+            if (!TryGetActionKey(side, actionId, out var actionKey, out var actionIdError))
+                return (false, 0, actionIdError);
+            if (actionKey is not null && _processedActionKeys.Contains(actionKey))
+                return (true, _pendingBlocksAvailable, null);
             if (_game.IsGameOver)
                 return (false, 0, "The match has already ended.");
             if (_pendingAttackerIndex is not null)
@@ -505,16 +585,23 @@ public sealed class MatchRoom
             {
                 _pendingAttackerIndex = attackerIndex;
                 _pendingBlocksAvailable = blocks;
+                if (actionKey is not null)
+                    _processedActionKeys.Add(actionKey);
                 return (true, blocks, null);
             }
 
             _game.AttackPlayer(attackerIndex);
+            if (actionKey is not null)
+                _processedActionKeys.Add(actionKey);
             return (true, 0, null);
         }
     }
 
     /// <summary>Resolve a pending player attack by blocking it with the defender's creature.</summary>
     public (bool Ok, string? Error) BlockPendingAttack(int blockerIndex)
+        => BlockPendingAttack(null, null, blockerIndex);
+
+    public (bool Ok, string? Error) BlockPendingAttack(string? side, string? actionId, int blockerIndex)
     {
         lock (_gate)
         {
@@ -522,6 +609,10 @@ public sealed class MatchRoom
                 return (false, PersistenceFaultMessage);
             if (_game is null)
                 return (false, "The match has not started yet.");
+            if (!TryGetActionKey(side, actionId, out var actionKey, out var actionIdError))
+                return (false, actionIdError);
+            if (actionKey is not null && _processedActionKeys.Contains(actionKey))
+                return (true, null);
             if (_game.IsGameOver)
                 return (false, "The match has already ended.");
             if (_pendingAttackerIndex is not int attackerIndex)
@@ -539,12 +630,18 @@ public sealed class MatchRoom
             }
 
             _pendingAttackerIndex = null;
+            _pendingBlocksAvailable = 0;
+            if (actionKey is not null)
+                _processedActionKeys.Add(actionKey);
             return (true, null);
         }
     }
 
     /// <summary>Pass on blocking a pending player attack, resolving it unblocked.</summary>
     public (bool Ok, string? Error) PassPendingAttack()
+        => PassPendingAttack(null, null);
+
+    public (bool Ok, string? Error) PassPendingAttack(string? side, string? actionId)
     {
         lock (_gate)
         {
@@ -552,6 +649,10 @@ public sealed class MatchRoom
                 return (false, PersistenceFaultMessage);
             if (_game is null)
                 return (false, "The match has not started yet.");
+            if (!TryGetActionKey(side, actionId, out var actionKey, out var actionIdError))
+                return (false, actionIdError);
+            if (actionKey is not null && _processedActionKeys.Contains(actionKey))
+                return (true, null);
             if (_game.IsGameOver)
                 return (false, "The match has already ended.");
             if (_pendingAttackerIndex is not int attackerIndex)
@@ -569,6 +670,9 @@ public sealed class MatchRoom
             }
 
             _pendingAttackerIndex = null;
+            _pendingBlocksAvailable = 0;
+            if (actionKey is not null)
+                _processedActionKeys.Add(actionKey);
             return (true, null);
         }
     }

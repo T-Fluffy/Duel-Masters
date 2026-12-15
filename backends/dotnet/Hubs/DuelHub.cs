@@ -267,17 +267,20 @@ public sealed class DuelHub : Hub<IDuelClientContract>
 
     // -------------------------------------------------------------- actions
 
-    public async Task StartTurn() => await RunGameAction(room => room.StartTurn());
+    public async Task StartTurn(string? actionId = null) =>
+        await RunGameAction(room => room.StartTurn(), actionId);
 
-    public async Task Draw() => await RunGameAction(room => room.Draw());
+    public async Task Draw(string? actionId = null) =>
+        await RunGameAction(room => room.Draw(), actionId);
 
-    public async Task PlayMana(int handIndex) =>
-        await RunGameAction(room => room.PlayManaToManaZone(handIndex));
+    public async Task PlayMana(int handIndex, string? actionId = null) =>
+        await RunGameAction(room => room.PlayManaToManaZone(handIndex), actionId);
 
-    public async Task SummonCreature(int handIndex) =>
-        await RunGameAction(room => room.SummonCreature(handIndex));
+    public async Task SummonCreature(int handIndex, string? actionId = null) =>
+        await RunGameAction(room => room.SummonCreature(handIndex), actionId);
 
-    public async Task SummonCreatureTargeted(int handIndex, string targetOwnerSide, int targetIndex)
+    public async Task SummonCreatureTargeted(
+        int handIndex, string targetOwnerSide, int targetIndex, string? actionId = null)
     {
         var player = ResolveRoom()?.PlayerForSide(targetOwnerSide);
         if (player is null)
@@ -285,13 +288,14 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("That target is not available.");
             return;
         }
-        await RunGameAction(game => game.SummonCreature(handIndex, player, targetIndex));
+        await RunGameAction(game => game.SummonCreature(handIndex, player, targetIndex), actionId);
     }
 
-    public async Task CastSpell(int handIndex) =>
-        await RunGameAction(room => room.CastSpell(handIndex));
+    public async Task CastSpell(int handIndex, string? actionId = null) =>
+        await RunGameAction(room => room.CastSpell(handIndex), actionId);
 
-    public async Task CastSpellTargeted(int handIndex, string targetOwnerSide, int targetIndex)
+    public async Task CastSpellTargeted(
+        int handIndex, string targetOwnerSide, int targetIndex, string? actionId = null)
     {
         var player = ResolveRoom()?.PlayerForSide(targetOwnerSide);
         if (player is null)
@@ -299,10 +303,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("That target is not available.");
             return;
         }
-        await RunGameAction(game => game.CastSpell(handIndex, player, targetIndex));
+        await RunGameAction(game => game.CastSpell(handIndex, player, targetIndex), actionId);
     }
 
-    public async Task AttackPlayer(int attackerIndex)
+    public async Task AttackPlayer(int attackerIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -310,10 +314,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        var (ok, _, error) = room.DeclarePlayerAttack(attackerIndex);
+        var (ok, _, error) = room.DeclarePlayerAttack(mySide, actionId, attackerIndex);
         if (!ok)
         {
             await Clients.Caller.ReceiveActionError(error ?? "That attack is not allowed.");
@@ -324,7 +328,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task BlockAttack(int blockerIndex)
+    public async Task BlockAttack(int blockerIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -332,10 +336,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireBlockDecisionSide(room, mySide))
+        if (!await RequireBlockDecisionSide(room, mySide, actionId))
             return;
 
-        var (ok, error) = room.BlockPendingAttack(blockerIndex);
+        var (ok, error) = room.BlockPendingAttack(mySide, actionId, blockerIndex);
         if (!ok)
         {
             await Clients.Caller.ReceiveActionError(error ?? "You cannot block with that creature.");
@@ -346,7 +350,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task PassBlock()
+    public async Task PassBlock(string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -354,10 +358,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireBlockDecisionSide(room, mySide))
+        if (!await RequireBlockDecisionSide(room, mySide, actionId))
             return;
 
-        var (ok, error) = room.PassPendingAttack();
+        var (ok, error) = room.PassPendingAttack(mySide, actionId);
         if (!ok)
         {
             await Clients.Caller.ReceiveActionError(error ?? "You cannot pass on this attack.");
@@ -373,7 +377,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     /// winner through the normal announcement path (broadcast, DuelResult
     /// rows, ELO), exactly like a battlefield defeat.
     /// </summary>
-    public async Task Surrender()
+    public async Task Surrender(string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -385,11 +389,11 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         if (!await EnsureRoomPersistenceReadyAsync(room))
             return;
-        if (!room.SurrenderSide(mySide))
+        if (!room.SurrenderSide(mySide, actionId, out var error))
         {
-            await Clients.Caller.ReceiveActionError(room.IsPersistenceFaulted
+            await Clients.Caller.ReceiveActionError(error ?? (room.IsPersistenceFaulted
                 ? MatchRoom.PersistenceFaultMessage
-                : "The match has already ended.");
+                : "The match has already ended."));
             return;
         }
 
@@ -397,7 +401,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task EvolveCreature(int handIndex, int baseIndex)
+    public async Task EvolveCreature(int handIndex, int baseIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -405,11 +409,11 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         // The base creature is always your own battle-zone creature.
-        if (!room.Execute(game => game.EvolveCreature(handIndex, baseIndex), out var error))
+        if (!room.Execute(mySide, actionId, game => game.EvolveCreature(handIndex, baseIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That evolution is not allowed.");
             return;
@@ -419,7 +423,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task EvolveCreatureTargeted(int handIndex, int baseIndex, string targetOwnerSide, int targetIndex)
+    public async Task EvolveCreatureTargeted(
+        int handIndex, int baseIndex, string targetOwnerSide, int targetIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -427,7 +432,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(targetOwnerSide);
@@ -437,7 +442,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
 
-        if (!room.Execute(game => game.EvolveCreature(handIndex, baseIndex, player, targetIndex), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.EvolveCreature(handIndex, baseIndex, player, targetIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That evolution is not allowed.");
             return;
@@ -447,7 +453,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task PlayShieldTrigger(int handIndex)
+    public async Task PlayShieldTrigger(int handIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -455,10 +461,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireShieldTriggerOwner(room, mySide))
+        if (!await RequireShieldTriggerOwner(room, mySide, actionId))
             return;
 
-        if (!room.Execute(game => game.PlayShieldTrigger(handIndex), out var error))
+        if (!room.Execute(mySide, actionId, game => game.PlayShieldTrigger(handIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "You cannot play that card as a Shield Trigger.");
             return;
@@ -468,7 +474,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task PlayShieldTriggerTargeted(int handIndex, string targetOwnerSide, int targetIndex)
+    public async Task PlayShieldTriggerTargeted(
+        int handIndex, string targetOwnerSide, int targetIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -476,7 +483,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireShieldTriggerOwner(room, mySide))
+        if (!await RequireShieldTriggerOwner(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(targetOwnerSide);
@@ -486,7 +493,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
 
-        if (!room.Execute(game => game.PlayShieldTrigger(handIndex, player, targetIndex), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.PlayShieldTrigger(handIndex, player, targetIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "You cannot play that card as a Shield Trigger.");
             return;
@@ -496,7 +504,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task DeclineShieldTriggers()
+    public async Task DeclineShieldTriggers(string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -504,19 +512,19 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireShieldTriggerOwner(room, mySide))
+        if (!await RequireShieldTriggerOwner(room, mySide, actionId))
             return;
 
-        room.Execute(game => game.DeclineShieldTriggers(), out _);
+        room.Execute(mySide, actionId, game => game.DeclineShieldTriggers(), out _);
 
         await BroadcastState(room);
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task AttackCreature(int attackerIndex, int targetIndex) =>
-        await RunGameAction(room => room.AttackCreature(attackerIndex, targetIndex));
+    public async Task AttackCreature(int attackerIndex, int targetIndex, string? actionId = null) =>
+        await RunGameAction(room => room.AttackCreature(attackerIndex, targetIndex), actionId);
 
-    public async Task ActivateTapAbility(int creatureIndex)
+    public async Task ActivateTapAbility(int creatureIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -524,10 +532,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        if (!room.Execute(game => game.ActivateTapAbility(creatureIndex), out var error))
+        if (!room.Execute(mySide, actionId, game => game.ActivateTapAbility(creatureIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That tap ability cannot be used right now.");
             return;
@@ -537,7 +545,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task ActivateTapAbilityTargeted(int creatureIndex, string targetSide, int targetIndex)
+    public async Task ActivateTapAbilityTargeted(
+        int creatureIndex, string targetSide, int targetIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -545,7 +554,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(targetSide);
@@ -555,7 +564,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
 
-        if (!room.Execute(game => game.ActivateTapAbility(creatureIndex, new[] { new SpellTarget(player, targetIndex) }), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.ActivateTapAbility(creatureIndex, new[] { new SpellTarget(player, targetIndex) }), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That tap ability cannot be used right now.");
             return;
@@ -565,7 +575,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task ActivateTapAbilityRace(int creatureIndex, string race)
+    public async Task ActivateTapAbilityRace(int creatureIndex, string race, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -573,10 +583,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        if (!room.Execute(game => game.ActivateTapAbility(creatureIndex, null, race), out var error))
+        if (!room.Execute(mySide, actionId, game => game.ActivateTapAbility(creatureIndex, null, race), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That tap ability cannot be used right now.");
             return;
@@ -592,7 +602,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     /// shield's card, which stays exactly where it was - is returned to the caller
     /// so only the shield's owner ever sees its face.
     /// </summary>
-    public async Task<CardState?> ActivateTapAbilityShield(int creatureIndex, int shieldIndex)
+    public async Task<CardState?> ActivateTapAbilityShield(
+        int creatureIndex, int shieldIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -600,7 +611,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return null;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return null;
 
         var player = room.PlayerForSide(mySide);
@@ -610,7 +621,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return null;
         }
         CardState? peeked = null;
-        if (!room.Execute(game =>
+        if (!room.Execute(mySide, actionId, game =>
         {
             game.ActivateTapAbilityShield(creatureIndex, player, shieldIndex);
             peeked = shieldIndex >= 0 && shieldIndex < player.Shields.Count
@@ -634,7 +645,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     /// (<see cref="DuelGameState.ScryCards"/>, owner-visible only), and the player
     /// resolves the window with <see cref="SubmitScryOrder"/>.
     /// </summary>
-    public async Task ActivateTapAbilityScry(int creatureIndex)
+    public async Task ActivateTapAbilityScry(int creatureIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -642,7 +653,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(mySide);
@@ -651,7 +662,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("Your player could not be resolved.");
             return;
         }
-        if (!room.Execute(game => game.ActivateTapAbilityScry(creatureIndex, player), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.ActivateTapAbilityScry(creatureIndex, player), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That tap ability cannot be used right now.");
             return;
@@ -662,7 +674,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     }
 
     /// <summary>Put the looked-at deck cards back in the given order (scry window).</summary>
-    public async Task SubmitScryOrder(List<string> orderedScryIds)
+    public async Task SubmitScryOrder(List<string> orderedScryIds, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -670,11 +682,11 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(mySide);
-        if (!room.Execute(game =>
+        if (!room.Execute(mySide, actionId, game =>
         {
             var window = game.ScryCards.ToList();
             if (orderedScryIds is null || orderedScryIds.Count != window.Count)
@@ -702,7 +714,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     }
 
     /// <summary>Submit an attack-decision "may look at N shields" answer: shield indices (0-based in the defender's zone).</summary>
-    public async Task AttackDecisionAccept(int[] shieldIndices)
+    public async Task AttackDecisionAccept(int[] shieldIndices, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -710,10 +722,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        if (!room.Execute(game =>
+        if (!room.Execute(mySide, actionId, game =>
         {
             var kind = game.PendingAttackDecision;
             if (kind == DuelGame.AttackDecisionKind.LookAtShields)
@@ -733,7 +745,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     }
 
     /// <summary>Submit an attack-decision "may destroy a creature" answer, naming the target side + battle-zone index.</summary>
-    public async Task AttackDecisionAcceptTargeted(string targetSide, int targetIndex)
+    public async Task AttackDecisionAcceptTargeted(
+        string targetSide, int targetIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -741,7 +754,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(targetSide);
@@ -751,7 +764,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
 
-        if (!room.Execute(game => game.AcceptAttackDestroy(player, targetIndex), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.AcceptAttackDestroy(player, targetIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That target is not a legal choice right now.");
             return;
@@ -762,7 +776,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     }
 
     /// <summary>Decline a pending attack-decision "you may ..." choice; the attack resumes with no effect.</summary>
-    public async Task AttackDecisionDecline()
+    public async Task AttackDecisionDecline(string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -770,10 +784,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        room.Execute(game => game.DeclineAttackDecision(), out _);
+        room.Execute(mySide, actionId, game => game.DeclineAttackDecision(), out _);
 
         await BroadcastState(room);
         await MaybeAnnounceWinner(room);
@@ -782,7 +796,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     // -------------------------------------------------------- crew ability
 
     /// <summary>Activate a Crew ability (no target/race), paying with the creature at <paramref name="payerIndex"/>.</summary>
-    public async Task ActivateCrewAbility(int abilityIndex, int payerIndex)
+    public async Task ActivateCrewAbility(int abilityIndex, int payerIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -790,10 +804,10 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        if (!room.Execute(game => game.ActivateCrewAbility(abilityIndex, payerIndex), out var error))
+        if (!room.Execute(mySide, actionId, game => game.ActivateCrewAbility(abilityIndex, payerIndex), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That Crew ability cannot be used right now.");
             return;
@@ -804,7 +818,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     }
 
     /// <summary>Activate a Crew ability targeting a creature, paying with the creature at <paramref name="payerIndex"/>.</summary>
-    public async Task ActivateCrewAbilityTargeted(int abilityIndex, int payerIndex, string targetSide, int targetIndex)
+    public async Task ActivateCrewAbilityTargeted(
+        int abilityIndex, int payerIndex, string targetSide, int targetIndex, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -812,7 +827,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
         var player = room.PlayerForSide(targetSide);
@@ -822,7 +837,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
 
-        if (!room.Execute(game => game.ActivateCrewAbility(abilityIndex, payerIndex, new[] { new SpellTarget(player, targetIndex) }), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.ActivateCrewAbility(abilityIndex, payerIndex, new[] { new SpellTarget(player, targetIndex) }), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That Crew ability cannot be used right now.");
             return;
@@ -833,7 +849,8 @@ public sealed class DuelHub : Hub<IDuelClientContract>
     }
 
     /// <summary>Activate a Crew ability naming a race, paying with the creature at <paramref name="payerIndex"/>.</summary>
-    public async Task ActivateCrewAbilityRace(int abilityIndex, int payerIndex, string race)
+    public async Task ActivateCrewAbilityRace(
+        int abilityIndex, int payerIndex, string race, string? actionId = null)
     {
         var mySide = ResolveSide(out var room);
         if (room is null || mySide is null)
@@ -841,10 +858,11 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             await Clients.Caller.ReceiveActionError("You are not in an active match.");
             return;
         }
-        if (!await RequireActiveSide(room, mySide))
+        if (!await RequireActiveSide(room, mySide, actionId))
             return;
 
-        if (!room.Execute(game => game.ActivateCrewAbility(abilityIndex, payerIndex, null, race), out var error))
+        if (!room.Execute(mySide, actionId,
+            game => game.ActivateCrewAbility(abilityIndex, payerIndex, null, race), out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That Crew ability cannot be used right now.");
             return;
@@ -854,16 +872,20 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         await MaybeAnnounceWinner(room);
     }
 
-    public async Task EndMainPhase() => await RunGameAction(room => room.EndMainPhase());
+    public async Task EndMainPhase(string? actionId = null) =>
+        await RunGameAction(room => room.EndMainPhase(), actionId);
 
-    public async Task EndTurn() => await RunGameAction(room => room.EndTurn());
+    public async Task EndTurn(string? actionId = null) =>
+        await RunGameAction(room => room.EndTurn(), actionId);
 
     // -------------------------------------------------------------- helpers
 
-    private async Task<bool> RequireActiveSide(MatchRoom room, string mySide)
+    private async Task<bool> RequireActiveSide(MatchRoom room, string mySide, string? actionId)
     {
         if (!await EnsureRoomPersistenceReadyAsync(room))
             return false;
+        if (room.WasActionProcessed(mySide, actionId))
+            return true;
         var activeSide = room.ActiveSide();
         if (activeSide is null || !string.Equals(mySide, activeSide, StringComparison.Ordinal))
         {
@@ -873,10 +895,12 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         return true;
     }
 
-    private async Task<bool> RequireBlockDecisionSide(MatchRoom room, string mySide)
+    private async Task<bool> RequireBlockDecisionSide(MatchRoom room, string mySide, string? actionId)
     {
         if (!await EnsureRoomPersistenceReadyAsync(room))
             return false;
+        if (room.WasActionProcessed(mySide, actionId))
+            return true;
         if (!room.HasPendingBlock)
         {
             await Clients.Caller.ReceiveActionError("There is no attack awaiting a blocker.");
@@ -891,10 +915,12 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         return true;
     }
 
-    private async Task<bool> RequireShieldTriggerOwner(MatchRoom room, string mySide)
+    private async Task<bool> RequireShieldTriggerOwner(MatchRoom room, string mySide, string? actionId)
     {
         if (!await EnsureRoomPersistenceReadyAsync(room))
             return false;
+        if (room.WasActionProcessed(mySide, actionId))
+            return true;
         if (!room.IsShieldTriggerOwnerSide(mySide))
         {
             await Clients.Caller.ReceiveActionError("You have no Shield Trigger cards to play right now.");
@@ -935,7 +961,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         return await db.Decks.AnyAsync(d => d.Id == deckId.Value && d.UserId == userId.Value);
     }
 
-    private async Task RunGameAction(Action<DuelGame> action)
+    private async Task RunGameAction(Action<DuelGame> action, string? actionId)
     {
         var mySide = ResolveSide(out var room);
         if (room is null)
@@ -952,6 +978,13 @@ public sealed class DuelHub : Hub<IDuelClientContract>
         if (!await EnsureRoomPersistenceReadyAsync(room))
             return;
 
+        if (room.WasActionProcessed(mySide, actionId))
+        {
+            await BroadcastState(room);
+            await MaybeAnnounceWinner(room);
+            return;
+        }
+
         var activeSide = room.ActiveSide();
         if (activeSide is null || !string.Equals(mySide, activeSide, StringComparison.Ordinal))
         {
@@ -965,7 +998,7 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             return;
         }
 
-        if (!room.Execute(action, out var error))
+        if (!room.Execute(mySide, actionId, action, out var error))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That action is not allowed right now.");
             return;
