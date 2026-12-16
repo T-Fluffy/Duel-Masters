@@ -627,11 +627,13 @@ public sealed class DuelHub : Hub<IDuelClientContract>
             peeked = shieldIndex >= 0 && shieldIndex < player.Shields.Count
                 ? CardState.FromCard(player.Shields[shieldIndex], $"Shield:{shieldIndex}")
                 : null;
-        }, out var error))
+        }, out var error, () => peeked))
         {
             await Clients.Caller.ReceiveActionError(error ?? "That shield cannot be looked at right now.");
             return null;
         }
+        if (peeked is null && room.TryGetActionResult(mySide, actionId, out var savedPeek))
+            peeked = savedPeek;
 
         await BroadcastState(room);
         await MaybeAnnounceWinner(room);

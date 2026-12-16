@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using DuelMasters.Domain;
+using DuelMasters.Domain.Networking;
 
 namespace DuelMasters.Server.Hubs;
 
@@ -20,4 +21,5 @@ public sealed class MatchRoomSnapshot
     public bool IsBotMatch { get; set; }
     public Dictionary<string, bool> RematchRequested { get; set; } = new();
     public string[] ProcessedActionKeys { get; set; } = Array.Empty<string>();
+    public Dictionary<string, CardState> ActionResults { get; set; } = new(StringComparer.Ordinal);
 }

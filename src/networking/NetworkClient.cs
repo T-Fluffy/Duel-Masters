@@ -279,8 +279,10 @@ public static class NetworkClient
         var actionId = Guid.NewGuid().ToString("N");
         FireAndForget(async () =>
         {
-            var peeked = await _connection!.InvokeAsync<CardState?>(
-                DuelContract.Hub.ActivateTapAbilityShield, creatureIndex, shieldIndex, actionId);
+            var peeked = await InvokeActionWithRetryAsync<CardState?>(
+                DuelContract.Hub.ActivateTapAbilityShield,
+                new object?[] { creatureIndex, shieldIndex },
+                actionId);
             if (peeked is not null)
                 PeekQueue.Enqueue(peeked);
         });
@@ -338,7 +340,23 @@ public static class NetworkClient
         FireAndForget(() => InvokeActionWithRetryAsync(method, args, actionId));
     }
 
-    private static async Task InvokeActionWithRetryAsync(string method, object?[] args, string actionId)
+    private static Task InvokeActionWithRetryAsync(string method, object?[] args, string actionId) =>
+        InvokeActionWithRetryCoreAsync<object?>(method, args, actionId, async (connection, name, invocationArgs) =>
+        {
+            await connection.InvokeCoreAsync(name, invocationArgs);
+            return null;
+        });
+
+    private static Task<TResult> InvokeActionWithRetryAsync<TResult>(
+        string method, object?[] args, string actionId) =>
+        InvokeActionWithRetryCoreAsync(method, args, actionId,
+            (connection, name, invocationArgs) => connection.InvokeCoreAsync<TResult>(name, invocationArgs));
+
+    private static async Task<TResult> InvokeActionWithRetryCoreAsync<TResult>(
+        string method,
+        object?[] args,
+        string actionId,
+        Func<HubConnection, string, object?[], Task<TResult>> invoke)
     {
         var connection = _connection ?? throw new InvalidOperationException("The duel connection is unavailable.");
         var invocationArgs = new object?[args.Length + 1];
@@ -352,8 +370,7 @@ public static class NetworkClient
                 await WaitForActionConnectionAsync(connection);
             try
             {
-                await connection.InvokeCoreAsync(method, invocationArgs);
-                return;
+                return await invoke(connection, method, invocationArgs);
             }
             catch (Exception ex)
             {

@@ -65,6 +65,10 @@ internal sealed class Bot
     public bool Evolved;
     public bool HasDecisionTargets;
     public bool PeekDone;
+    public string? ShieldPeekActionId;
+    public string? ShieldPeekCardId;
+    public int ShieldPeekCreatureIndex;
+    public int ShieldPeekIndex;
     public bool ScryStarted;
     public bool ScryDone;
     public bool ScryWindowOwnerSeen;
@@ -644,7 +648,9 @@ internal static class Program
             }
             Track(host, sA);
             Track(joiner, sB);
-            if (stopOnPendingBlock && sA.AttackPending)
+            if (stopOnPendingBlock
+                && sA.AttackPending
+                && (!host.HasDecisionTargets || host.PeekDone))
                 return true;
             if (!stopOnPendingBlock && joiner.MaxTurnSeen >= targetJoinerTurns)
                 return true;
@@ -916,8 +922,22 @@ internal static class Program
         // Drive until a live Blocker window is open so the restart tests room-
         // level pending-attacker state as well as ordinary game state.
         if (!await DriveScriptedTurnsAsync(host, joiner, int.MaxValue, 60, stopOnPendingBlock: true)
-            || host.Latest is not { AttackPending: true })
-            throw new InvalidOperationException("The scripted match did not open a blocker window in time.");
+            || host.Latest is not { AttackPending: true }
+            || host.ShieldPeekActionId is null)
+            throw new InvalidOperationException(
+                "The scripted match did not open a blocker window after a shield-look result in time.");
+
+        if (host.ShieldPeekActionId is { } inMemoryPeekId && host.ShieldPeekCardId is { } inMemoryPeekCardId)
+        {
+            var replayed = await host.Conn.InvokeAsync<CardState?>(
+                DuelContract.Hub.ActivateTapAbilityShield,
+                host.ShieldPeekCreatureIndex,
+                host.ShieldPeekIndex,
+                inMemoryPeekId);
+            if (replayed?.CardId != inMemoryPeekCardId)
+                throw new InvalidOperationException(
+                    $"The same-process shield-look retry returned '{replayed?.CardId ?? "<null>"}' instead of '{inMemoryPeekCardId}'.");
+        }
 
         var pendingState = host.Latest!;
         var savedTurn = host.Latest!.TurnNumber;
@@ -958,6 +978,19 @@ internal static class Program
                 Failure($"{recovered.Name} did not recover the pending blocker decision");
             if (recovered == host && (own.HandCount != savedHostHandCount || own.DeckCount != savedHostDeckCount))
                 Failure("host's hand/deck counts changed across process restart");
+        }
+
+        if (host.ShieldPeekActionId is { } shieldPeekId && host.ShieldPeekCardId is { } expectedPeekCardId)
+        {
+            var replayedPeek = await host.Conn.InvokeAsync<CardState?>(
+                DuelContract.Hub.ActivateTapAbilityShield,
+                host.ShieldPeekCreatureIndex,
+                host.ShieldPeekIndex,
+                shieldPeekId);
+            if (replayedPeek?.CardId != expectedPeekCardId)
+                Failure($"shield-look retry after restart returned '{replayedPeek?.CardId ?? "<null>"}' instead of '{expectedPeekCardId}'");
+            else
+                Info("shield-look retry after restart returned the original private result without tapping again");
         }
 
         generation = host.LastStateGen;
@@ -1484,11 +1517,12 @@ internal static class Program
                     c.CardId == AdomisId && c.HasTapAbility && c.CanUseTapAbility && c.TapDecisionKind == "shield");
                 if (aIdx >= 0 && me.ShieldCount > 0)
                 {
+                    var actionId = Guid.NewGuid().ToString("N");
                     CardState? peeked;
                     try
                     {
                         peeked = await b.Conn.InvokeAsync<CardState?>(
-                            DuelContract.Hub.ActivateTapAbilityShield, aIdx, 0, Guid.NewGuid().ToString("N"));
+                            DuelContract.Hub.ActivateTapAbilityShield, aIdx, 0, actionId);
                         b.LastEvent = DateTime.UtcNow;
                     }
                     catch (Exception ex)
@@ -1502,6 +1536,10 @@ internal static class Program
                     {
                         Info($"shield-look (Adomis) peeked shield[0] = {peeked.Name} ({peeked.CardId})");
                         b.PeekDone = true;
+                        b.ShieldPeekActionId = actionId;
+                        b.ShieldPeekCardId = peeked.CardId;
+                        b.ShieldPeekCreatureIndex = aIdx;
+                        b.ShieldPeekIndex = 0;
                     }
                     return true;
                 }

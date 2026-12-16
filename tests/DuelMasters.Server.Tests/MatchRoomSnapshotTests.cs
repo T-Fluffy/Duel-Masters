@@ -164,7 +164,9 @@ public sealed class MatchRoomSnapshotTests
         room.MarkSnapshotPersisted(initial);
 
         const string actionId = "stable-client-action-01";
-        Assert.True(room.Execute(DuelSide.Player1, actionId, game => game.StartTurn(), out var firstError), firstError);
+        var peekResult = new CardState { CardId = "private-shield", Name = "Private Shield" };
+        Assert.True(room.Execute(DuelSide.Player1, actionId, game => game.StartTurn(),
+            out var firstError, () => peekResult), firstError);
         Assert.True(room.Execute(DuelSide.Player1, actionId, game => game.Draw(), out var retryError), retryError);
         Assert.Equal("Draw", room.StateFor(DuelSide.Player1).Phase);
 
@@ -182,6 +184,9 @@ public sealed class MatchRoomSnapshotTests
         Assert.True(restored.Execute(DuelSide.Player1, actionId, game => game.Draw(), out var restoredRetryError),
             restoredRetryError);
         Assert.Equal("Draw", restored.StateFor(DuelSide.Player1).Phase);
+        Assert.True(restored.TryGetActionResult(DuelSide.Player1, actionId, out var savedPeek));
+        Assert.Equal("private-shield", savedPeek?.CardId);
+        Assert.False(restored.TryGetActionResult(DuelSide.Player2, actionId, out _));
     }
 
     private static void PlayTurn(MatchRoom room)

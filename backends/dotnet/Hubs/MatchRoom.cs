@@ -45,6 +45,7 @@ public sealed class MatchRoom
     private MatchRoomSnapshot? _lastDurableSnapshot;
     private bool _persistenceFaulted;
     private readonly HashSet<string> _processedActionKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CardState> _actionResults = new(StringComparer.Ordinal);
 
     internal SemaphoreSlim SnapshotPersistenceGate { get; } = new(1, 1);
 
@@ -94,6 +95,7 @@ public sealed class MatchRoom
                 IsBotMatch = IsBotSide(DuelSide.Player2),
                 RematchRequested = new Dictionary<string, bool>(_rematchRequested),
                 ProcessedActionKeys = _processedActionKeys.ToArray(),
+                ActionResults = new Dictionary<string, CardState>(_actionResults, StringComparer.Ordinal),
             };
         }
     }
@@ -138,6 +140,8 @@ public sealed class MatchRoom
         foreach (var request in snapshot.RematchRequested)
             room._rematchRequested[request.Key] = request.Value;
         room._processedActionKeys.UnionWith(snapshot.ProcessedActionKeys);
+        foreach (var result in snapshot.ActionResults)
+            room._actionResults[result.Key] = result.Value;
         if (snapshot.IsBotMatch)
             room.Bot = new MatchBot(room, room._game!.Player2, DuelSide.Player2);
         return room;
@@ -216,6 +220,9 @@ public sealed class MatchRoom
             _rematchRequested[request.Key] = request.Value;
         _processedActionKeys.Clear();
         _processedActionKeys.UnionWith(snapshot.ProcessedActionKeys);
+        _actionResults.Clear();
+        foreach (var result in snapshot.ActionResults)
+            _actionResults[result.Key] = result.Value;
         Bot = snapshot.IsBotMatch
             ? new MatchBot(this, _game.Player2, DuelSide.Player2)
             : null;
@@ -346,6 +353,7 @@ public sealed class MatchRoom
         _pendingBlocksAvailable = 0;
         _rematchRequested.Clear();
         _processedActionKeys.Clear();
+        _actionResults.Clear();
         _duelResultsRecordedForRound = false;
         Bot = IsBotSide(DuelSide.Player2) ? new MatchBot(this, p2, DuelSide.Player2) : null;
     }
@@ -415,7 +423,12 @@ public sealed class MatchRoom
     /// the next durable room snapshot, so a client retry after a lost response
     /// resumes the current state without applying the mutation twice.
     /// </summary>
-    public bool Execute(string? side, string? actionId, Action<DuelGame> action, out string? error)
+    public bool Execute(
+        string? side,
+        string? actionId,
+        Action<DuelGame> action,
+        out string? error,
+        Func<CardState?>? resultFactory = null)
     {
         lock (_gate)
         {
@@ -440,7 +453,11 @@ public sealed class MatchRoom
             {
                 action(_game);
                 if (actionKey is not null)
+                {
                     _processedActionKeys.Add(actionKey);
+                    if (resultFactory?.Invoke() is { } result)
+                        _actionResults[actionKey] = result;
+                }
                 error = null;
                 return true;
             }
@@ -475,6 +492,16 @@ public sealed class MatchRoom
             return false;
         lock (_gate)
             return _processedActionKeys.Contains(actionKey);
+    }
+
+    public bool TryGetActionResult(string side, string? actionId, out CardState? result)
+    {
+        result = null;
+        if (!TryGetActionKey(side, actionId, out var actionKey, out _)
+            || actionKey is null)
+            return false;
+        lock (_gate)
+            return _actionResults.TryGetValue(actionKey, out result);
     }
 
     /// <summary>
