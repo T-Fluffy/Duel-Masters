@@ -60,6 +60,10 @@ public partial class NetworkLobby : Control
                 SetStatus(err, isError: true);
                 SetButtonsEnabled(true);
             }
+            else if (NetworkClient.TryDequeueJoined(out var match))
+            {
+                SetStatus($"Match code: {match.MatchCode}. Waiting for an opponent to join.");
+            }
             else if (NetworkClient.TryDequeueState(out _))
             {
                 _connecting = false;
