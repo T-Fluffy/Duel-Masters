@@ -1,25 +1,28 @@
 # Duel Masters Backends
 
-Authoritative, protocol-neutral server implementations for the Duel Masters TCG.
-The client talks to any of these over a **JSON WebSocket contract**
-(`action` / `sessionId` / `playerId` / `payload`), so the transport below can be
-swapped without touching the Godot client.
+Backend services for the Duel Masters TCG. The implemented client/server
+integration uses the **.NET 10 backend** for REST APIs and authoritative online
+matches over ASP.NET Core SignalR. The NestJS and Spring Boot projects are
+scaffolds, not drop-in alternatives to the current client.
 
-All implementations share the same rules source of truth:
-`src/rules/DuelMasters.Domain` (pure C#, zero dependencies).
+The implemented .NET server shares its rules source of truth with the client and
+tests: `src/rules/DuelMasters.Domain` (pure C#, zero engine dependencies).
 
 ## Stacks
 
-| Folder          | Stack                    | Transport          | Port | Status                       |
-| --------------- | ------------------------ | ------------------ | ---- | ---------------------------- |
-| `dotnet/`       | .NET 8 (EF Core + Npgsql)| REST + JWT         | 8080 | Implemented (Phase 1.5)      |
-| `nestjs/`       | NestJS + Socket.io       | WebSockets         | 3000 | Scaffold only                |
-| `spring-boot/`  | Spring Boot STOMP        | WebSockets/STOMP   | 8080 | Scaffold only                |
+| Folder          | Stack                      | Transport          | Port | Status                    |
+| --------------- | -------------------------- | ------------------ | ---- | ------------------------- |
+| `dotnet/`       | .NET 10 (EF Core + Npgsql) | REST + JWT, SignalR | 8080 | Implemented             |
+| `nestjs/`       | NestJS + Socket.io         | WebSockets         | 3000 | Scaffold only             |
+| `spring-boot/`  | Spring Boot STOMP          | WebSockets/STOMP   | 8080 | Scaffold only             |
 
-The `dotnet/` server (Phase 1.5) exposes JWT-authenticated REST endpoints over
-PostgreSQL for the card catalog, users, and decks. Matchmaking/real-time play
-over SignalR (DuelHub) lands in Phase 4, and the JSON WebSocket contract
-(`action` / `sessionId` / `playerId` / `payload`) is shared by all backends.
+The `dotnet/` server exposes JWT-authenticated REST endpoints over PostgreSQL
+for the card catalog, users, decks, profiles, and rankings. Its `DuelHub`
+SignalR endpoint (`/duel`) hosts server-authoritative matches, including
+reconnect and rematch flows. The client receives viewer-relative game state so
+opponent hidden information stays server-redacted. Shared DTOs are in
+`src/rules/Networking/`; the alternative backend folders have not implemented
+the current REST and SignalR contracts.
 
 Endpoints:
 - `POST /api/auth/register` / `POST /api/auth/login` → JWT

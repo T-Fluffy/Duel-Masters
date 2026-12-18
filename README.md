@@ -14,10 +14,9 @@ game, built with:
 - **Godot 4.x (C#)** for the client — 2D/2.5D arena with a Master-Duel-inspired
   presentation (hover feedback, tap animations, shield-break VFX).
 - A **pure C# rules library** (`DuelMasters.Domain`) shared by the client, the
-  tests, the AI, and (later) the authoritative backend — zero engine dependencies.
-- A **protocol-neutral JSON WebSocket contract** so the backend can run on
-  **.NET 10 (SignalR)** today and be swapped to **NestJS (Socket.io)** or
-  **Spring Boot (STOMP)** later without touching the client.
+  tests, the AI and the authoritative backend — zero engine dependencies.
+- An **ASP.NET Core .NET 10 backend** for REST APIs and server-authoritative
+  multiplayer over SignalR.
 - A **Python ingestion pipeline** that turns raw card PNG/JPEG images into a
   structured `cards.json` database (OCR + web-scrape → keyword/effect mapping for
   **DM01–09**, including evolution creatures).
@@ -57,7 +56,8 @@ game, built with:
   shows real player names and the winner. Hosts and joiners can each bring one of
   their **saved decks** from the deck builder (or fall back to a random deck),
   and the live board supports evolution, blocking and shield triggers exactly like
-  the hotseat arena.
+  the hotseat arena. The PvP board uses the same top-to-bottom table layout and
+  adapts card sizes to the available window space.
 - **100% tap-ability coverage** — the last two modelled tap abilities, shield-look
   (Adomis) and deck scry/reorder (Garatyano), work in the engine, AI, hotseat and
   online matches; `Tap_NotModelled` no longer appears in the shipped catalog.
@@ -74,8 +74,8 @@ game, built with:
   winner path: banner, DuelResult rows, ELO and rematch.
 - **Session UX** — remember-me (token restore, password never stored), logout,
   guest mode, and guided re-login on expired sessions.
-- **Arena display safety** — card-size slider can never push the mana zone or
-  footer buttons off-screen; sizes clamp to the window fit in both arenas.
+- **Arena display safety** — card-size settings adapt to the available window
+  space in both the hotseat and PvP arenas so zones and turn controls stay visible.
 - **Backend hardening** — EF Core migrations (no more `EnsureCreated`), JWT
   authentication on the SignalR hub with seat-to-user binding, per-IP rate
   limiting on auth endpoints, and an opt-in Redis backplane for multi-instance
@@ -200,9 +200,12 @@ duel_masters/
 
 ## Networking
 
-The client talks to the backend over a neutral JSON message schema
-(`action` / `sessionId` / `playerId` / `payload`), so the transport is
-interchangeable. The authoritative .NET 10 SignalR hub is Phase 4.
+The Godot client uses the ASP.NET Core backend's REST API and SignalR hub
+(`http://127.0.0.1:8080/duel`) for online matches. The server owns match rules
+and sends viewer-relative game snapshots, keeping the opponent's hidden cards
+redacted. Shared networking DTOs live in `src/rules/Networking/`; alternate
+NestJS and Spring Boot backends are scaffolds, not currently interchangeable
+implementations.
 
 ## Architecture docs
 
