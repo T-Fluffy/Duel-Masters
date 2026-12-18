@@ -75,7 +75,7 @@ public partial class NetworkArena : Control
 
 	private Label _status = null!;
 	private Label _prompt = null!;
-	private HBoxContainer _actionBar = null!;
+	private HFlowContainer _actionBar = null!;
 	private Button _endTurn = null!;
 	private Button _rematch = null!;
 
@@ -128,20 +128,37 @@ public partial class NetworkArena : Control
 		GameSettings.CardSizeMultiplierChanged -= Refresh;
 	}
 
-	private (float W, float H) ScaledCardSize()
+	public override void _Notification(int what)
 	{
-		var wantH = 195f * GameSettings.CardSizeMultiplier;
-		// Two zone rows share the window height: reserve chrome (margins,
-		// status, grave buttons, prompt, footer, separations) and split the
-		// rest. Cap the height so the footer buttons can never be pushed
-		// off-screen, no matter the slider; width follows the card aspect.
-		var h = Size.Y;
-		if (h > 0f)
-		{
-			var fitH = Mathf.Max(90f, (h - 300f) / 2f);
-			wantH = Mathf.Min(wantH, Mathf.Max(fitH, 195f * 0.4f));
-		}
-		return (wantH * 140f / 195f, wantH);
+		base._Notification(what);
+		if (what == NotificationResized)
+			CallDeferred(nameof(HandleResize));
+	}
+
+	private void HandleResize()
+	{
+		Refresh();
+	}
+
+	private (float W, float H) ScaledCardSize(float zoneScale = 1f)
+	{
+		// Match the single-player table: keep fixed chrome and zone captions in
+		// the budget, then share the remaining height between six compact rows
+		// (hands, shields and mana) and the two flexible battle rows.
+		const float FixedChrome = 354f;
+		const float WeightedCardRows = 7.04f;
+		const float CardAspect = 140f / 195f;
+		var heightFit = Mathf.Max(36f, (Size.Y - FixedChrome) / WeightedCardRows);
+
+		// Hands are the widest single row. Shrink the cards before a narrow
+		// window forces the hand into extra rows and pushes the controls away.
+		var availableWidth = Mathf.Max(120f, Size.X - 32f);
+		var widthFit = Mathf.Max(36f, (availableWidth - 9f * 8f) / 10f / CardAspect);
+		var cardHeight = Mathf.Min(
+			195f * GameSettings.CardSizeMultiplier,
+			Mathf.Min(heightFit, widthFit));
+		var scaledHeight = cardHeight * zoneScale;
+		return (scaledHeight * CardAspect, scaledHeight);
 	}
 
 	public override void _Process(double delta)
@@ -226,64 +243,67 @@ public partial class NetworkArena : Control
 	{
 		var margin = new MarginContainer();
 		margin.SetAnchorsPreset(LayoutPreset.FullRect);
-		margin.AddThemeConstantOverride("margin_left", 24);
-		margin.AddThemeConstantOverride("margin_top", 16);
-		margin.AddThemeConstantOverride("margin_right", 24);
-		margin.AddThemeConstantOverride("margin_bottom", 16);
+		margin.AddThemeConstantOverride("margin_left", 16);
+		margin.AddThemeConstantOverride("margin_top", 8);
+		margin.AddThemeConstantOverride("margin_right", 16);
+		margin.AddThemeConstantOverride("margin_bottom", 8);
 		AddChild(margin);
 
 		var root = new VBoxContainer();
-		root.AddThemeConstantOverride("separation", 10);
+		root.AddThemeConstantOverride("separation", 4);
+		root.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+		root.SizeFlagsVertical = SizeFlags.ExpandFill;
 		margin.AddChild(root);
 
-		var oppRow = new HBoxContainer();
-		oppRow.AddThemeConstantOverride("separation", 16);
-		_oppHand = BuildZone("OPPONENT HAND", out _);
-		_oppShields = BuildZone("SHIELDS", out _);
-		_oppMana = BuildZone("OPPONENT MANA", out _);
-		_oppBattle = BuildZone("OPPONENT BATTLE", out _);
-		oppRow.AddChild(_oppHand);
-		oppRow.AddChild(_oppShields);
-		oppRow.AddChild(_oppMana);
-		oppRow.AddChild(_oppBattle);
-		root.AddChild(oppRow);
-
-		_status = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Center };
-		_status.AddThemeFontSizeOverride("font_size", 22);
-		root.AddChild(_status);
-
-		var myRow = new HBoxContainer();
-		myRow.AddThemeConstantOverride("separation", 16);
-		_myShields = BuildZone("YOUR SHIELDS", out _);
-		_myBattle = BuildZone("YOUR BATTLE", out _);
-		_myMana = BuildZone("YOUR MANA", out _);
-		_myHand = BuildZone("YOUR HAND", out _);
-		myRow.AddChild(_myShields);
-		myRow.AddChild(_myBattle);
-		myRow.AddChild(_myMana);
-		myRow.AddChild(_myHand);
-		root.AddChild(myRow);
-
-		var graveRow = new HBoxContainer();
-		graveRow.AddThemeConstantOverride("separation", 12);
+		var header = new HBoxContainer();
+		header.AddThemeConstantOverride("separation", 8);
+		var title = new Label { Text = "ONLINE DUEL" };
+		title.AddThemeFontSizeOverride("font_size", 18);
+		title.AddThemeColorOverride("font_color", UiStyles.TitleText);
+		header.AddChild(title);
+		header.AddChild(new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill });
 		_myGrave = new Button { Text = "My graveyard (0)" };
 		_myGrave.Pressed += () => ShowGrave(Me());
 		_oppGrave = new Button { Text = "Opponent's graveyard (0)" };
 		_oppGrave.Pressed += () => ShowGrave(Opp());
-		graveRow.AddChild(_myGrave);
-		graveRow.AddChild(_oppGrave);
-		graveRow.AddChild(new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill });
-		root.AddChild(graveRow);
+		header.AddChild(_myGrave);
+		header.AddChild(_oppGrave);
+		// SceneOptionsMenu overlays the top-right corner of this scene.
+		header.AddChild(new Control { CustomMinimumSize = new Vector2(56, 0) });
+		root.AddChild(header);
 
-		_prompt = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Center };
-		_prompt.AddThemeFontSizeOverride("font_size", 16);
-		root.AddChild(_prompt);
+		_oppHand = BuildTableZone(root, "OPPONENT HAND");
+		_oppShields = BuildTableZone(root, "OPPONENT SHIELDS", stretchRatio: 0.62f);
+		_oppMana = BuildTableZone(root, "OPPONENT MANA", stretchRatio: 0.9f);
+		_oppBattle = BuildTableZone(root, "OPPONENT BATTLE", stretchRatio: 1.45f);
+
+		var hud = new VBoxContainer();
+		hud.AddThemeConstantOverride("separation", 2);
+		hud.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+		_status = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Center, AutowrapMode = TextServer.AutowrapMode.WordSmart };
+		_status.AddThemeFontSizeOverride("font_size", 18);
+		hud.AddChild(_status);
+		_prompt = new Label { Text = "", HorizontalAlignment = HorizontalAlignment.Center, AutowrapMode = TextServer.AutowrapMode.WordSmart };
+		_prompt.AddThemeFontSizeOverride("font_size", 14);
+		hud.AddChild(_prompt);
+		_actionBar = new HFlowContainer
+		{
+			SizeFlagsHorizontal = SizeFlags.ExpandFill,
+			Alignment = FlowContainer.AlignmentMode.Center,
+		};
+		_actionBar.AddThemeConstantOverride("h_separation", 8);
+		_actionBar.AddThemeConstantOverride("v_separation", 4);
+		hud.AddChild(_actionBar);
+		root.AddChild(hud);
+
+		_myBattle = BuildTableZone(root, "YOUR BATTLE", stretchRatio: 1.45f);
+		_myShields = BuildTableZone(root, "YOUR SHIELDS", stretchRatio: 0.62f);
+		_myMana = BuildTableZone(root, "YOUR MANA", stretchRatio: 0.9f);
+		_myHand = BuildTableZone(root, "YOUR HAND");
 
 		var footer = new HBoxContainer();
-		footer.AddThemeConstantOverride("separation", 16);
-		_actionBar = new HBoxContainer();
-		_actionBar.AddThemeConstantOverride("separation", 10);
-		footer.AddChild(_actionBar);
+		footer.Alignment = BoxContainer.AlignmentMode.Center;
+		footer.AddThemeConstantOverride("separation", 12);
 		_endTurn = new Button { Text = "End Turn" };
 		_endTurn.Pressed += OnEndTurn;
 		footer.AddChild(_endTurn);
@@ -300,6 +320,16 @@ public partial class NetworkArena : Control
 		var options = new SceneOptionsMenu { ShowBackToMenu = true, ShowSurrender = true };
 		options.SurrenderRequested += () => NetworkClient.Surrender();
 		AddChild(options);
+	}
+
+	private VBoxContainer BuildTableZone(VBoxContainer root, string caption, float stretchRatio = 1f)
+	{
+		var zone = BuildZone(caption, out _);
+		zone.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+		zone.SizeFlagsVertical = SizeFlags.ExpandFill;
+		zone.SizeFlagsStretchRatio = stretchRatio;
+		root.AddChild(zone);
+		return zone;
 	}
 
 	private void BuildScryPopup()
@@ -322,11 +352,15 @@ public partial class NetworkArena : Control
 	{
 		var box = new VBoxContainer();
 		box.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+		box.SizeFlagsVertical = SizeFlags.ExpandFill;
 		box.AddThemeConstantOverride("separation", 6);
 		title = new Label { Text = caption };
 		title.AddThemeFontSizeOverride("font_size", 13);
 		box.AddChild(title);
 		var flow = new HFlowContainer();
+		flow.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+		flow.SizeFlagsVertical = SizeFlags.ExpandFill;
+		flow.Alignment = FlowContainer.AlignmentMode.Center;
 		flow.AddThemeConstantOverride("h_separation", 8);
 		flow.AddThemeConstantOverride("v_separation", 8);
 		box.AddChild(flow);
@@ -975,13 +1009,13 @@ public partial class NetworkArena : Control
 			return;
 
 		BuildHand(_oppHand, Opp().Hand, faceDown: true);
-		BuildShields(_oppShields, Opp().ShieldCount);
-		BuildZone(_oppMana, Opp().ManaZone, _prevOppManaTapped, ManaTapStaggerSeconds);
+		BuildShields(_oppShields, Opp().ShieldCount, cardScale: 0.62f);
+		BuildZone(_oppMana, Opp().ManaZone, _prevOppManaTapped, ManaTapStaggerSeconds, cardScale: 0.9f);
 		BuildZone(_oppBattle, Opp().BattleZone);
 
-		BuildShields(_myShields, Me().ShieldCount);
+		BuildShields(_myShields, Me().ShieldCount, cardScale: 0.62f);
 		BuildZone(_myBattle, Me().BattleZone);
-		BuildZone(_myMana, Me().ManaZone, _prevMyManaTapped, ManaTapStaggerSeconds);
+		BuildZone(_myMana, Me().ManaZone, _prevMyManaTapped, ManaTapStaggerSeconds, cardScale: 0.9f);
 		BuildHand(_myHand, Me().Hand, faceDown: false);
 
 		_myGrave.Text = $"My graveyard ({Me().Graveyard.Count})";
@@ -1434,11 +1468,16 @@ public partial class NetworkArena : Control
 		Prompt($"Shield Trigger: choose a target for {card.Name}, or press Esc to leave it in hand.");
 	}
 
-	private void BuildZone(VBoxContainer box, List<CardState> zone, List<bool>? prevTappedFlags = null, float staggerSeconds = 0f)
+	private void BuildZone(
+		VBoxContainer box,
+		List<CardState> zone,
+		List<bool>? prevTappedFlags = null,
+		float staggerSeconds = 0f,
+		float cardScale = 1f)
 	{
 		var flow = GetFlow(box);
 		Clear(flow);
-		var (sw, sh) = ScaledCardSize();
+		var (sw, sh) = ScaledCardSize(cardScale);
 		for (var i = 0; i < zone.Count; i++)
 		{
 			var c = zone[i];
@@ -1485,11 +1524,11 @@ public partial class NetworkArena : Control
 		UpdateTitle(box, hand.Count);
 	}
 
-	private void BuildShields(VBoxContainer box, int count)
+	private void BuildShields(VBoxContainer box, int count, float cardScale = 1f)
 	{
 		var flow = GetFlow(box);
 		Clear(flow);
-		var (sw, sh) = ScaledCardSize();
+		var (sw, sh) = ScaledCardSize(cardScale);
 		for (var i = 0; i < count; i++)
 		{
 			var view = new CardView(null, faceDown: true);
