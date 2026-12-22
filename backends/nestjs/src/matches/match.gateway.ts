@@ -133,6 +133,17 @@ export class MatchGateway implements OnGatewayConnection, OnGatewayDisconnect {
     });
   }
 
+  @SubscribeMessage('RequestRematch')
+  async requestRematch(
+    @ConnectedSocket() client: Socket,
+  ): Promise<boolean | null> {
+    return this.run(client, async () => {
+      const result = await this.matches.requestRematch(client.id);
+      this.broadcast(result.deliveries);
+      return result.restarted;
+    });
+  }
+
   @SubscribeMessage('Action')
   async action(
     @ConnectedSocket() client: Socket,

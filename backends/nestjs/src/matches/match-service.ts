@@ -81,6 +81,7 @@ interface MatchRoom {
   revision: number;
   isRanked: boolean;
   pendingBlock: PendingBlockState | null;
+  rematchRequestedSides: Set<DuelSide>;
   processedActionKeys: Set<string>;
   restoredFromDatabase: boolean;
   persistenceFaulted: boolean;
@@ -106,6 +107,11 @@ export interface MatchActionInput {
 
 export interface MatchJoinResult {
   info: MatchInfo;
+  deliveries: MatchStateDelivery[];
+}
+
+export interface MatchRematchResult {
+  restarted: boolean;
   deliveries: MatchStateDelivery[];
 }
 
@@ -186,6 +192,7 @@ export class MatchService {
         revision: 0,
         isRanked: false,
         pendingBlock: null,
+        rematchRequestedSides: new Set(),
         processedActionKeys: new Set(),
         restoredFromDatabase: false,
         persistenceFaulted: false,
@@ -249,6 +256,7 @@ export class MatchService {
         roundNumber: 1,
         processedActionKeys: [],
         pendingBlock: null,
+        rematchRequestedSides: [],
       };
 
       await this.createRound(room, joiner, snapshot);
@@ -331,6 +339,87 @@ export class MatchService {
         info: this.matchInfo(room, side),
         deliveries: this.stateDeliveries(room),
       };
+    });
+  }
+
+  async requestRematch(connectionId: string): Promise<MatchRematchResult> {
+    const assignment = this.connectionSeats.get(connectionId);
+    if (!assignment) {
+      throw new ForbiddenException('You are not in an active match.');
+    }
+
+    return this.withRoomLock(assignment.code, async () => {
+      const room = this.rooms.get(assignment.code);
+      if (!room?.game || room.joiner === null) {
+        throw new ConflictException('The match has not started yet.');
+      }
+      if (room.persistenceFaulted) {
+        throw new ServiceUnavailableException(
+          'The match is paused until a player reconnects and reloads the durable state.',
+        );
+      }
+      if (!room.game.isGameOver) {
+        throw new ConflictException('The match has not ended yet.');
+      }
+      const seat = this.seatFor(room, assignment.side);
+      if (seat === null || seat.connectionId !== connectionId) {
+        throw new ForbiddenException('You are not in an active match.');
+      }
+      if (room.rematchRequestedSides.has(assignment.side)) {
+        return { restarted: false, deliveries: [] };
+      }
+
+      const previous = this.createSnapshot(room);
+      room.rematchRequestedSides.add(assignment.side);
+      const otherSide: DuelSide = assignment.side === 'Player1' ? 'Player2' : 'Player1';
+      if (!room.rematchRequestedSides.has(otherSide)) {
+        try {
+          await this.persistSnapshot(room);
+        } catch (error) {
+          this.restoreRoomState(room, previous);
+          room.persistenceFaulted = true;
+          throw new ServiceUnavailableException(
+            'The rematch request could not be saved; reconnect to reload the durable state.',
+            { cause: error },
+          );
+        }
+        return { restarted: false, deliveries: [] };
+      }
+
+      let decks: [Card[], Card[]];
+      try {
+        decks = this.decksForRematch(room.game);
+      } catch (error) {
+        this.restoreRoomState(room, previous);
+        throw new ServiceUnavailableException(
+          'The original decks could not be restored for the rematch.',
+          { cause: error },
+        );
+      }
+
+      const game = new DuelGame(
+        new Player(room.host.name, decks[0]),
+        new Player(room.joiner.name, decks[1]),
+        new SnapshotRandom(),
+      );
+      game.startGame();
+      room.game = game;
+      room.roundId = randomUUID();
+      room.roundNumber += 1;
+      room.pendingBlock = null;
+      room.rematchRequestedSides.clear();
+      room.processedActionKeys.clear();
+      try {
+        await this.persistNextRound(room);
+      } catch (error) {
+        this.restoreRoomState(room, previous);
+        room.persistenceFaulted = true;
+        throw new ServiceUnavailableException(
+          'The rematch could not be saved; reconnect to reload the durable state.',
+          { cause: error },
+        );
+      }
+      return { restarted: true, deliveries: this.stateDeliveries(room) };
     });
   }
 
@@ -583,6 +672,40 @@ export class MatchService {
     room.revision = nextRevision;
   }
 
+  private async persistNextRound(room: MatchRoom): Promise<void> {
+    if (room.roundId === null || room.game === null || room.joiner === null) {
+      throw new ConflictException('The match has not started yet.');
+    }
+    const joiner = room.joiner;
+    const previousRevision = room.revision;
+    const nextRevision = previousRevision + 1;
+    const snapshot = this.createSnapshot(room);
+    await this.database.transaction(async (client) => {
+      await client.query(
+        `INSERT INTO match_rounds
+         (id, match_code, round_number, host_user_id, host_deck_id,
+          joiner_user_id, joiner_deck_id, is_ranked)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          room.roundId, room.code, room.roundNumber, room.host.userId,
+          room.host.deckId, joiner.userId, joiner.deckId, room.isRanked,
+        ],
+      );
+      const result = await client.query(
+        `UPDATE match_records
+         SET snapshot_json = $1::jsonb, snapshot_revision = $2,
+             finished_at_utc = NULL, winner_side = NULL
+         WHERE code = $3 AND snapshot_revision = $4
+         RETURNING code`,
+        [JSON.stringify(snapshot), nextRevision, room.code, previousRevision],
+      );
+      if (result.rowCount !== 1) {
+        throw new ConflictException('The durable match state changed; reload before retrying.');
+      }
+    });
+    room.revision = nextRevision;
+  }
+
   private async recordRoundResults(
     client: PoolClient,
     room: MatchRoom,
@@ -694,6 +817,7 @@ export class MatchService {
       roundNumber: room.roundNumber,
       processedActionKeys: [...room.processedActionKeys],
       pendingBlock: room.pendingBlock === null ? null : { ...room.pendingBlock },
+      rematchRequestedSides: [...room.rematchRequestedSides],
     };
   }
 
@@ -702,7 +826,38 @@ export class MatchService {
     room.roundId = snapshot.roundId;
     room.roundNumber = snapshot.roundNumber;
     room.pendingBlock = snapshot.pendingBlock;
+    room.rematchRequestedSides = new Set(snapshot.rematchRequestedSides);
     room.processedActionKeys = new Set(snapshot.processedActionKeys);
+  }
+
+  private decksForRematch(game: DuelGame): [Card[], Card[]] {
+    const snapshot = game.captureSnapshot();
+    const cardByKey = new Map(snapshot.cards.map((card) => [card.key, card]));
+    const getDeck = (playerIndex: number): Card[] => {
+      const player = snapshot.players[playerIndex];
+      if (player === undefined) {
+        throw new Error('The saved match has an invalid player index.');
+      }
+      const keys = [
+        ...player.deckCardKeys,
+        ...player.shieldCardKeys,
+        ...snapshot.instances
+          .filter((instance) => instance.ownerIndex === playerIndex)
+          .map((instance) => instance.cardKey),
+      ];
+      if (keys.length !== 40) {
+        throw new Error(`The saved player deck contains ${keys.length} cards instead of 40.`);
+      }
+      return keys.map((key) => {
+        const definition = cardByKey.get(key);
+        if (definition === undefined) {
+          throw new Error(`The saved match is missing card definition '${key}'.`);
+        }
+        const { key: _key, ...data } = definition;
+        return new Card(data);
+      });
+    };
+    return [getDeck(0), getDeck(1)];
   }
 
   private async restoreRoom(code: string): Promise<MatchRoom | null> {
@@ -759,6 +914,7 @@ export class MatchService {
       revision,
       isRanked: row.isRanked,
       pendingBlock: snapshot?.pendingBlock ?? null,
+      rematchRequestedSides: new Set(snapshot?.rematchRequestedSides ?? []),
       processedActionKeys: new Set(snapshot?.processedActionKeys ?? []),
       restoredFromDatabase: true,
       persistenceFaulted: false,
@@ -783,7 +939,9 @@ export class MatchService {
       throw new ServiceUnavailableException('The stored match snapshot is invalid.');
     }
     const snapshot = parsed as Partial<MatchSnapshot>;
-    if (snapshot.version !== matchSnapshotVersion
+    const isLegacyVersion = snapshot.version === 1;
+    const rematchRequestedSides = isLegacyVersion ? [] : snapshot.rematchRequestedSides;
+    if ((!isLegacyVersion && snapshot.version !== matchSnapshotVersion)
       || typeof snapshot.roundId !== 'string'
       || !uuidPattern.test(snapshot.roundId)
       || !Number.isInteger(snapshot.roundNumber)
@@ -793,6 +951,10 @@ export class MatchService {
       || !snapshot.processedActionKeys.every((key) =>
         typeof key === 'string' && key.length > 8 && key.length <= 72
         && (key.startsWith('Player1:') || key.startsWith('Player2:')))
+      || !Array.isArray(rematchRequestedSides)
+      || rematchRequestedSides.length > 2
+      || new Set(rematchRequestedSides).size !== rematchRequestedSides.length
+      || !rematchRequestedSides.every((side) => side === 'Player1' || side === 'Player2')
       || (snapshot.pendingBlock !== null
         && (typeof snapshot.pendingBlock !== 'object'
           || !Number.isInteger(snapshot.pendingBlock.attackerIndex)
@@ -804,7 +966,11 @@ export class MatchService {
       || snapshot.game === null) {
       throw new ServiceUnavailableException('The stored match snapshot has an unsupported or invalid format.');
     }
-    return snapshot as MatchSnapshot;
+    return {
+      ...snapshot,
+      version: matchSnapshotVersion,
+      rematchRequestedSides,
+    } as MatchSnapshot;
   }
 
   private stateDeliveries(room: MatchRoom): MatchStateDelivery[] {

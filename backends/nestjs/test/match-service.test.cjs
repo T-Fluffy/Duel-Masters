@@ -119,6 +119,19 @@ function createDatabase() {
       record.snapshotRevision = 1;
       return { rows: [{ code }], rowCount: 1 };
     }
+    if (text.includes('UPDATE match_records') && text.includes('finished_at_utc = NULL')) {
+      const [snapshot, revision, code, previousRevision] = values;
+      const record = records.get(code);
+      if (!record || record.snapshotRevision !== previousRevision) {
+        return { rows: [], rowCount: 0 };
+      }
+      record.snapshotJson = JSON.parse(snapshot);
+      record.snapshotRevision = revision;
+      record.winnerSide = null;
+      record.finishedAtUtc = null;
+      snapshotWrites += 1;
+      return { rows: [{ code }], rowCount: 1 };
+    }
     if (text.includes('UPDATE match_records') && text.includes('snapshot_revision = $2')) {
       if (failSnapshotWrite) {
         failSnapshotWrite = false;
@@ -140,11 +153,20 @@ function createDatabase() {
     }
     if (text.includes('INSERT INTO match_rounds')) {
       const [id] = values;
-      rounds.set(id, true);
+      rounds.set(id, { finished: false });
       return { rows: [], rowCount: 1 };
     }
     if (text.includes('UPDATE match_rounds')) {
-      return { rows: [{ id: values[1] }], rowCount: rounds.has(values[1]) ? 1 : 0 };
+      const round = rounds.get(values[1]);
+      if (round && !round.finished) {
+        round.finished = true;
+        return { rows: [{ id: values[1] }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+    if (text.includes('SELECT id FROM match_rounds')) {
+      const exists = rounds.has(values[0]);
+      return { rows: exists ? [{ id: values[0] }] : [], rowCount: exists ? 1 : 0 };
     }
     if (text.includes('INSERT INTO duel_results')) {
       results.push(values);
@@ -160,6 +182,7 @@ function createDatabase() {
   return {
     records,
     results,
+    rounds,
     profiles,
     get snapshotWrites() {
       return snapshotWrites;
@@ -232,6 +255,9 @@ test('match service hosts, joins, persists actions once, and restores a seat aft
   assert.equal(database.profiles.get(joinerId).onlineWins, 1);
 
   service.disconnect('socket-joiner');
+  const legacySnapshot = database.records.get(host.matchCode).snapshotJson;
+  legacySnapshot.version = 1;
+  delete legacySnapshot.rematchRequestedSides;
   const restartedService = new MatchService(database);
   restartedService.markConnected('socket-joiner-reconnected');
   const rejoined = await restartedService.rejoinMatch(
@@ -348,4 +374,58 @@ test('restart recovery rejects malformed persisted pending-block state', async (
     ),
     /unsupported or invalid format/,
   );
+});
+
+test('rematch waits for both players and resumes the original decks after restart', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  service.markConnected('socket-joiner');
+  const host = await service.hostMatch('socket-host', hostId, { yourName: 'Host' });
+  await service.joinMatch('socket-joiner', joinerId, {
+    matchCode: host.matchCode,
+    yourName: 'Joiner',
+  });
+  await assert.rejects(
+    () => service.requestRematch('socket-host'),
+    /match has not ended/,
+  );
+  await service.performAction('socket-host', { type: 'StartTurn' });
+  await service.performAction('socket-host', { type: 'Draw' });
+  await service.performAction('socket-host', { type: 'Surrender' });
+
+  const firstRequest = await service.requestRematch('socket-host');
+  assert.equal(firstRequest.restarted, false);
+  assert.deepEqual(
+    database.records.get(host.matchCode).snapshotJson.rematchRequestedSides,
+    ['Player1'],
+  );
+
+  service.disconnect('socket-host');
+  service.disconnect('socket-joiner');
+  const restartedService = new MatchService(database);
+  restartedService.markConnected('socket-host-reconnected');
+  restartedService.markConnected('socket-joiner-reconnected');
+  await restartedService.rejoinMatch('socket-host-reconnected', hostId, {
+    matchCode: host.matchCode,
+    yourSide: 'Player1',
+  });
+  await restartedService.rejoinMatch('socket-joiner-reconnected', joinerId, {
+    matchCode: host.matchCode,
+    yourSide: 'Player2',
+  });
+  const nextRound = await restartedService.requestRematch('socket-joiner-reconnected');
+
+  assert.equal(nextRound.restarted, true);
+  assert.equal(nextRound.deliveries.length, 2);
+  assert.equal(database.rounds.size, 2);
+  assert.equal(database.records.get(host.matchCode).finishedAtUtc, null);
+  assert.equal(database.records.get(host.matchCode).winnerSide, null);
+  assert.equal(database.records.get(host.matchCode).snapshotJson.roundNumber, 2);
+  assert.deepEqual(
+    database.records.get(host.matchCode).snapshotJson.rematchRequestedSides,
+    [],
+  );
+  assert.equal(nextRound.deliveries[0].state.phase, 'Untap');
+  assert.equal(nextRound.deliveries[0].state.turnNumber, 1);
 });

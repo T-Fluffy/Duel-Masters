@@ -39,16 +39,18 @@ preserves account password hashes and copies profiles, decks, match records,
 snapshots, rounds, and results into the separate Nest database.
 
 NestJS hosts authoritative matches through the Socket.IO `/duel` namespace.
-`HostMatch`, `JoinMatch`, `RejoinMatch`, and `Action` events support persistent
-human matches, authenticated seat recovery after a server restart, idempotent
-action retries, and state broadcasts after successful database checkpoints.
+`HostMatch`, `JoinMatch`, `RejoinMatch`, `RequestRematch`, and `Action` events
+support persistent human matches, authenticated seat recovery after a server
+restart, idempotent action retries, and state broadcasts after successful
+database checkpoints. Rematches start after both human players request one and
+reuse the original deck compositions, including after server recovery.
 `Action` currently exposes core turn flow, mana, summon/cast, attacks and
 blocking, shield triggers, attack choices, and surrender. Saved decks are
 ownership-checked and validated; players without a selected deck get a
 40-card basic deck built from supported catalog cards. Ranked results update
 ELO and win/loss totals only when both authenticated players use decks they
-own. AI matches, rematches, horizontal multi-instance room coordination, and
-the Godot Socket.IO transport are not implemented yet.
+own. AI matches, horizontal multi-instance room coordination, and the Godot
+Socket.IO transport are not implemented yet.
 
 The TypeScript engine currently covers core turn flow, mana, summoning, spells,
 direct attacks, blockers, battles, basic shield triggers, targeted creature
@@ -68,9 +70,9 @@ NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
 persistence foundation, core combat rules, versioned game snapshot/restore,
 viewer-relative state serialization, and the first authoritative human-match
 flow over Socket.IO are in place. The remaining work is to complete
-card-effect parity and AI in TypeScript, add rematches, improve match
-coordination for multiple server instances, and integrate the transport with
-Godot. .NET remains available until parity testing is complete.
+card-effect parity and AI in TypeScript, improve match coordination for
+multiple server instances, and integrate the transport with Godot. .NET remains
+available until parity testing is complete.
 
 NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`
 volume. The existing .NET database and `backends_pgdata` volume remain
