@@ -91,7 +91,7 @@ test('rejects a card with unported effects without spending mana or removing it 
   game.draw();
   const fireMana = new CardInstance(card('Mana'), player1);
   const effectCard = new CardInstance(
-    card('EffectCreature', { effects: [{ id: 'OnPlay_TapCreature', target: 'OpponentCreature', value: 0, data: '' }] }),
+    card('EffectCreature', { effects: [{ id: 'OnPlay_UnportedTestEffect', target: 'None', value: 0, data: '' }] }),
     player1,
   );
   player1.manaZone.push(fireMana);

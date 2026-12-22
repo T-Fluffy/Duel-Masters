@@ -38,11 +38,12 @@ tap abilities for the planned TypeScript engine. The explicit .NET data importer
 preserves account password hashes and copies profiles, decks, match records,
 snapshots, rounds, and results into the separate Nest database. Server-authoritative
 matches are not implemented yet. The TypeScript engine currently covers core
-turn flow, mana, basic summoning, no-effect spells, direct attacks, blockers,
-battles, basic shield triggers, draw/charge effects, supported cost modifiers,
-Power Attacker, and destruction replacements. Cards with other unported effects
-are rejected. Full card-effect parity, AI, Socket.IO, and Godot transport
-selection remain outstanding. Spring Boot remains a scaffold.
+turn flow, mana, summoning, spells, direct attacks, blockers, battles, basic
+shield triggers, targeted creature effects, deck search, selected graveyard
+and mana-zone movement, opponent sacrifice, draw/charge effects, supported cost
+modifiers, Power Attacker, and destruction replacements. Cards with other
+unported effects are rejected. Full card-effect parity, AI, Socket.IO, and
+Godot transport selection remain outstanding. Spring Boot remains a scaffold.
 
 ## Planned NestJS port
 

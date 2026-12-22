@@ -12,11 +12,40 @@ const supportedEffectIds = new Set([
   'OnDestroyed_ToMana',
   'OnPlay_ChargeMana',
   'OnPlay_Draw',
+  'OnPlay_DestroyAny',
+  'OnPlay_DestroyOwnCreature',
+  'OnPlay_DestroyPowerAtMost',
+  'OnPlay_FromGraveyardToMana',
+  'OnPlay_ManaToGrave',
+  'OnPlay_OpponentSacrifice',
+  'OnPlay_ReturnFromGraveyard',
+  'OnPlay_ReturnFromMana',
+  'OnPlay_ReturnToHand',
+  'OnPlay_SearchDeck',
+  'OnPlay_TapCreature',
+  'OnPlay_UntapAllOwnCreatures',
+  'OnPlay_UntapOwnCreature',
   'PowerAttacker_AttackBoost',
   'Spell_ChargeMana',
+  'Spell_BoostPower',
+  'Spell_DestroyAllCreatures',
+  'Spell_DestroyAny',
+  'Spell_DestroyPowerAtMost',
   'Spell_Draw',
+  'Spell_OpponentSacrifice',
+  'Spell_ReturnToHand',
+  'Spell_ReturnFromGraveyard',
+  'Spell_SearchToHand',
+  'Spell_SearchToMana',
+  'Spell_TapCreature',
+  'Spell_UntapOwnCreature',
   'StaticPower_AlwaysBoost',
 ]);
+
+export interface CreatureTarget {
+  owner: Player;
+  index: number;
+}
 
 export class DuelGame {
   private activeIndex = 0;
@@ -209,7 +238,7 @@ export class DuelGame {
     this.manaChargedThisTurn = true;
   }
 
-  summonCreature(handIndex: number): CardInstance {
+  summonCreature(handIndex: number, target?: CreatureTarget): CardInstance {
     this.ensureTurnPhase('Main');
     this.ensureShieldTriggerWindowClosed();
     if (this.hasAttackedThisTurn) {
@@ -232,17 +261,18 @@ export class DuelGame {
     }
     this.ensureBattleEffectsSupported();
     this.ensureEffectsSupported(card);
+    this.validateOnPlayTarget(card, this.activePlayer, target);
 
     this.payManaFor(this.activePlayer, card);
     this.activePlayer.hand.splice(handIndex, 1);
     instance.zone = 'BattleZone';
     instance.isSummoningSick = !card.hasKeyword('SpeedAttacker');
     this.activePlayer.battleZone.push(instance);
-    this.resolveBattleZoneEntry(instance);
+    this.resolveBattleZoneEntry(instance, target);
     return instance;
   }
 
-  castSpell(handIndex: number): CardInstance {
+  castSpell(handIndex: number, targets: readonly CreatureTarget[] = []): CardInstance {
     this.ensureTurnPhase('Main');
     this.ensureShieldTriggerWindowClosed();
     if (this.hasAttackedThisTurn) {
@@ -255,6 +285,7 @@ export class DuelGame {
     }
     this.ensureBattleEffectsSupported();
     this.ensureEffectsSupported(instance.card);
+    this.validateSpellTargets(this.activePlayer, instance.card, targets);
 
     this.payManaFor(this.activePlayer, instance.card);
     this.activePlayer.hand.splice(handIndex, 1);
@@ -266,7 +297,7 @@ export class DuelGame {
       this.activePlayer.graveyard.push(instance);
     }
     this.castSpellThisTurn = true;
-    this.resolveSpellEffects(this.activePlayer, instance);
+    this.resolveSpellEffects(this.activePlayer, instance, targets);
     return instance;
   }
 
@@ -356,7 +387,7 @@ export class DuelGame {
     this.battle(attacker, target);
   }
 
-  playShieldTrigger(handIndex: number): CardInstance {
+  playShieldTrigger(handIndex: number, target?: CreatureTarget): CardInstance {
     const owner = this.shieldTriggerOwner;
     if (owner === null || !this.shieldTriggerWindowActive) {
       throw new RuleViolationError('There are no Shield Trigger cards waiting to be played.');
@@ -372,6 +403,11 @@ export class DuelGame {
       );
     }
     this.ensureEffectsSupported(instance.card);
+    if (instance.card.isCreature) {
+      this.validateOnPlayTarget(instance.card, owner, target);
+    } else {
+      this.validateSpellTargets(owner, instance.card, target ? [target] : []);
+    }
 
     this.pendingShieldTriggers.splice(this.pendingShieldTriggers.indexOf(instance), 1);
     if (this.pendingShieldTriggers.length === 0) {
@@ -383,7 +419,7 @@ export class DuelGame {
       instance.isTapped = false;
       instance.isSummoningSick = !instance.card.hasKeyword('SpeedAttacker');
       owner.battleZone.push(instance);
-      this.resolveBattleZoneEntry(instance);
+      this.resolveBattleZoneEntry(instance, target);
     } else if (instance.card.hasKeyword('Charger')) {
       instance.zone = 'ManaZone';
       owner.manaZone.push(instance);
@@ -392,7 +428,7 @@ export class DuelGame {
       owner.graveyard.push(instance);
     }
     if (instance.card.cardType === 'Spell') {
-      this.resolveSpellEffects(owner, instance);
+      this.resolveSpellEffects(owner, instance, target ? [target] : []);
     }
     return instance;
   }
@@ -646,24 +682,300 @@ export class DuelGame {
     }
   }
 
-  private resolveBattleZoneEntry(instance: CardInstance): void {
+  private resolveBattleZoneEntry(instance: CardInstance, target?: CreatureTarget): void {
+    const owner = instance.owner;
+    if (owner === null) {
+      throw new Error('A creature entering the battle zone must have an owner.');
+    }
     for (const effect of instance.card.effects) {
       if (effect.id === 'OnPlay_Draw') {
-        this.drawToHand(instance.owner!, Math.max(0, effect.value));
+        this.drawToHand(owner, Math.max(0, effect.value));
       } else if (effect.id === 'OnPlay_ChargeMana') {
-        this.chargeTopOfDeck(instance.owner!);
+        this.chargeTopOfDeck(owner);
+      } else if (effect.id === 'OnPlay_ReturnFromGraveyard') {
+        this.moveGraveToHand(owner, Math.max(1, effect.value), effect.data);
+      } else if (effect.id === 'OnPlay_ReturnFromMana') {
+        this.moveManaToHand(owner, Math.max(1, effect.value));
+      } else if (effect.id === 'OnPlay_SearchDeck') {
+        this.searchDeckTo(owner, effect.data, false);
+      } else if (effect.id === 'OnPlay_FromGraveyardToMana') {
+        this.moveGraveToMana(owner, Math.max(1, effect.value), effect.data);
+      } else if (effect.id === 'OnPlay_ManaToGrave') {
+        this.moveManaToGrave(owner);
+      } else if (effect.id === 'OnPlay_UntapAllOwnCreatures') {
+        for (const creature of owner.battleZone) {
+          creature.isTapped = false;
+        }
+      } else if (effect.id === 'OnPlay_OpponentSacrifice') {
+        this.opponentSacrificesCreature(this.opponentOf(owner));
+      } else if (this.isOnPlayTargetEffect(effect.id) && target !== undefined) {
+        const targetCreature = this.resolveCreatureTarget(effect, owner, target);
+        if (targetCreature !== null) {
+          this.applyTargetedEffect(effect, targetCreature);
+        }
       }
     }
   }
 
-  private resolveSpellEffects(actor: Player, spell: CardInstance): void {
+  private resolveSpellEffects(
+    actor: Player,
+    spell: CardInstance,
+    targets: readonly CreatureTarget[],
+  ): void {
+    let targetCursor = 0;
     for (const effect of spell.card.effects) {
       if (effect.id === 'Spell_Draw') {
         this.drawToHand(actor, Math.max(0, effect.value));
       } else if (effect.id === 'Spell_ChargeMana') {
         this.chargeTopOfDeck(actor);
+      } else if (effect.id === 'Spell_DestroyAllCreatures') {
+        const creatures = [...this.player1.battleZone, ...this.player2.battleZone];
+        for (const creature of creatures) {
+          this.destroyCreature(creature);
+        }
+      } else if (effect.id === 'Spell_OpponentSacrifice') {
+        this.opponentSacrificesCreature(this.opponentOf(actor));
+      } else if (effect.id === 'Spell_SearchToHand') {
+        this.searchDeckTo(actor, effect.data, false);
+      } else if (effect.id === 'Spell_SearchToMana') {
+        this.searchDeckTo(actor, effect.data, true);
+      } else if (effect.id === 'Spell_ReturnFromGraveyard') {
+        this.moveGraveToHand(actor, Math.max(1, effect.value), effect.data);
+      } else if (this.isTargetedEffect(effect) && targetCursor < targets.length) {
+        const targetCreature = this.resolveCreatureTarget(effect, actor, targets[targetCursor++]);
+        if (targetCreature !== null) {
+          this.applyTargetedEffect(effect, targetCreature);
+        }
       }
     }
+  }
+
+  private validateOnPlayTarget(
+    card: Card,
+    actor: Player,
+    target: CreatureTarget | undefined,
+  ): void {
+    if (target === undefined) {
+      return;
+    }
+    for (const effect of card.effects.filter((item) => this.isOnPlayTargetEffect(item.id))) {
+      this.resolveCreatureTarget(effect, actor, target);
+    }
+  }
+
+  private validateSpellTargets(
+    actor: Player,
+    card: Card,
+    targets: readonly CreatureTarget[],
+  ): void {
+    const targetEffects = card.effects.filter((effect) => this.isTargetedEffect(effect));
+    if (targetEffects.length === 0 || targets.length === 0) {
+      return;
+    }
+    if (targetEffects.length !== 1 || targets.length !== 1) {
+      throw new RuleViolationError(`'${card.name}' requires unsupported target selection.`);
+    }
+    this.resolveCreatureTarget(targetEffects[0], actor, targets[0]);
+  }
+
+  private resolveCreatureTarget(
+    effect: Card['effects'][number],
+    actor: Player,
+    target: CreatureTarget,
+  ): CardInstance | null {
+    if (effect.target === 'None') {
+      return null;
+    }
+    if (target.owner !== this.player1 && target.owner !== this.player2) {
+      throw new RuleViolationError('The target does not belong to this game.');
+    }
+    if (!Number.isInteger(target.index)
+      || target.index < 0
+      || target.index >= target.owner.battleZone.length) {
+      throw new RuleViolationError('The target index is out of range of the battle zone.');
+    }
+    const creature = target.owner.battleZone[target.index];
+    if (!creature.card.isCreature) {
+      throw new RuleViolationError(`'${creature.card.name}' is not a creature and cannot be targeted.`);
+    }
+    if (
+      (effect.target === 'OwnCreature' && target.owner !== actor)
+      || (effect.target === 'OpponentCreature' && target.owner === actor)
+    ) {
+      throw new RuleViolationError(`'${effect.id}' cannot target that creature.`);
+    }
+    if (effect.target !== 'AnyCreature'
+      && effect.target !== 'OwnCreature'
+      && effect.target !== 'OpponentCreature') {
+      throw new RuleViolationError(`'${effect.id}' uses an unsupported target scope.`);
+    }
+    if (
+      (effect.id === 'Spell_DestroyPowerAtMost' || effect.id === 'OnPlay_DestroyPowerAtMost')
+      && this.currentPower(creature) > effect.value
+    ) {
+      throw new RuleViolationError(
+        `'${creature.card.name}' has power greater than ${effect.value} and cannot be destroyed.`,
+      );
+    }
+    if (
+      effect.id === 'OnPlay_DestroyOwnCreature'
+      && effect.value > 0
+      && this.currentPower(creature) > effect.value
+    ) {
+      throw new RuleViolationError(
+        `'${creature.card.name}' has power greater than ${effect.value} and cannot be destroyed.`,
+      );
+    }
+    return creature;
+  }
+
+  private isTargetedEffect(effect: Card['effects'][number]): boolean {
+    return effect.target !== 'None';
+  }
+
+  private isOnPlayTargetEffect(effectId: string): boolean {
+    return [
+      'OnPlay_TapCreature',
+      'OnPlay_ReturnToHand',
+      'OnPlay_DestroyPowerAtMost',
+      'OnPlay_UntapOwnCreature',
+      'OnPlay_DestroyOwnCreature',
+      'OnPlay_DestroyAny',
+    ].includes(effectId);
+  }
+
+  private applyTargetedEffect(effect: Card['effects'][number], target: CardInstance): void {
+    switch (effect.id) {
+      case 'Spell_DestroyPowerAtMost':
+      case 'Spell_DestroyAny':
+      case 'OnPlay_DestroyPowerAtMost':
+      case 'OnPlay_DestroyAny':
+      case 'OnPlay_DestroyOwnCreature':
+        this.destroyCreature(target);
+        break;
+      case 'Spell_ReturnToHand':
+      case 'OnPlay_ReturnToHand':
+        this.returnToHand(target);
+        break;
+      case 'Spell_TapCreature':
+      case 'OnPlay_TapCreature':
+        target.isTapped = true;
+        break;
+      case 'Spell_UntapOwnCreature':
+      case 'OnPlay_UntapOwnCreature':
+        target.isTapped = false;
+        break;
+      case 'Spell_BoostPower':
+        target.tempPower += effect.value;
+        break;
+    }
+  }
+
+  private returnToHand(target: CardInstance): void {
+    const owner = target.owner;
+    if (owner === null) {
+      return;
+    }
+    owner.battleZone.splice(owner.battleZone.indexOf(target), 1);
+    target.zone = 'Hand';
+    target.isTapped = false;
+    target.isSummoningSick = false;
+    target.attackedThisTurn = false;
+    owner.hand.push(target);
+  }
+
+  private moveGraveToHand(player: Player, count: number, filter: string): void {
+    let moved = 0;
+    for (let index = player.graveyard.length - 1; index >= 0 && moved < count; index -= 1) {
+      const instance = player.graveyard[index];
+      if (!this.cardMatches(instance.card, filter)) {
+        continue;
+      }
+      player.graveyard.splice(index, 1);
+      instance.zone = 'Hand';
+      instance.isTapped = false;
+      player.hand.push(instance);
+      moved += 1;
+    }
+  }
+
+  private moveManaToHand(player: Player, count: number): void {
+    for (let index = 0; index < count && player.manaZone.length > 0; index += 1) {
+      const instance = player.manaZone.shift()!;
+      instance.zone = 'Hand';
+      player.hand.push(instance);
+    }
+  }
+
+  private moveGraveToMana(player: Player, count: number, filter: string): void {
+    let moved = 0;
+    for (let index = player.graveyard.length - 1; index >= 0 && moved < count; index -= 1) {
+      const instance = player.graveyard[index];
+      if (!this.cardMatches(instance.card, filter)) {
+        continue;
+      }
+      player.graveyard.splice(index, 1);
+      instance.zone = 'ManaZone';
+      player.manaZone.push(instance);
+      moved += 1;
+    }
+  }
+
+  private moveManaToGrave(player: Player): void {
+    const instance = player.manaZone.shift();
+    if (instance === undefined) {
+      return;
+    }
+    instance.zone = 'Graveyard';
+    player.graveyard.push(instance);
+  }
+
+  private searchDeckTo(player: Player, filter: string, toMana: boolean): void {
+    const index = player.deck.findIndex((card) => this.cardMatches(card, filter));
+    if (index >= 0) {
+      const card = player.deck.splice(index, 1)[0];
+      const instance = new CardInstance(card, player);
+      instance.zone = toMana ? 'ManaZone' : 'Hand';
+      if (toMana) {
+        player.manaZone.push(instance);
+      } else {
+        player.hand.push(instance);
+      }
+    }
+    this.shuffleDeck(player);
+  }
+
+  private opponentSacrificesCreature(player: Player): void {
+    const victim = player.battleZone.reduce<CardInstance | null>((weakest, candidate) =>
+      weakest === null || this.currentPower(candidate) < this.currentPower(weakest)
+        ? candidate
+        : weakest,
+    null);
+    if (victim !== null) {
+      this.destroyCreature(victim);
+    }
+  }
+
+  private cardMatches(card: Card, filter: string): boolean {
+    const value = filter.trim();
+    if (value.length === 0) {
+      return true;
+    }
+    const creatureSuffix = ' creature';
+    if (value.toLowerCase().endsWith(creatureSuffix)) {
+      const civilization = value.slice(0, -creatureSuffix.length).trim();
+      if (card.isCreature && card.civilization.toLowerCase() === civilization.toLowerCase()) {
+        return true;
+      }
+    }
+    const filterLower = value.toLowerCase();
+    const cardTypeLower = card.cardType.toLowerCase();
+    const raceLower = card.race.toLowerCase();
+    return cardTypeLower.includes(filterLower)
+      || filterLower.includes(cardTypeLower)
+      || card.name.toLowerCase().includes(filterLower)
+      || (raceLower.length > 0
+        && (raceLower.includes(filterLower) || filterLower.includes(raceLower)));
   }
 
   private chargeTopOfDeck(player: Player): void {
@@ -699,6 +1011,10 @@ export class DuelGame {
 
   private civilizationMatches(civilization: string, filter: string): boolean {
     return filter.trim().length === 0 || civilization.toLowerCase() === filter.toLowerCase();
+  }
+
+  private opponentOf(player: Player): Player {
+    return player === this.player1 ? this.player2 : this.player1;
   }
 
   private drawToHand(player: Player, amount: number): void {
