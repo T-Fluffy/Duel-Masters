@@ -8,6 +8,13 @@ const supportedEffectIds = new Set([
   'CostIncrease_Cast_ByCiv',
   'CostIncrease_Summon_ByCiv',
   'OnDestroyed_Draw',
+  'OnDestroyed_DiscardHand',
+  'OnDestroyed_DestroyAllPowerAtMost',
+  'OnDestroyed_DestroyMana',
+  'OnDestroyed_OpponentDiscardRandom',
+  'OnDestroyed_ReturnFromGraveyard',
+  'OnDestroyed_ShieldToGrave',
+  'OnDestroyed_ShieldToHand',
   'OnDestroyed_ToHand',
   'OnDestroyed_ToMana',
   'AttackTrigger_ChargeMana',
@@ -672,6 +679,28 @@ export class DuelGame {
     for (const effect of creature.card.effects) {
       if (effect.id === 'OnDestroyed_Draw') {
         this.drawToHand(owner, Math.max(0, effect.value));
+      } else if (effect.id === 'OnDestroyed_OpponentDiscardRandom') {
+        this.discardRandom(this.opponentOf(owner), Math.max(1, effect.value));
+      } else if (effect.id === 'OnDestroyed_DiscardHand') {
+        this.discardEntireHand(owner);
+        this.discardEntireHand(this.opponentOf(owner));
+      } else if (effect.id === 'OnDestroyed_DestroyMana') {
+        for (let index = 0; index < Math.max(1, effect.value); index += 1) {
+          this.moveManaToGrave(owner);
+          this.moveManaToGrave(this.opponentOf(owner));
+        }
+      } else if (effect.id === 'OnDestroyed_DestroyAllPowerAtMost') {
+        const victims = [...this.player1.battleZone, ...this.player2.battleZone]
+          .filter((candidate) => this.currentPower(candidate) <= effect.value);
+        for (const victim of victims) {
+          this.destroyCreature(victim);
+        }
+      } else if (effect.id === 'OnDestroyed_ReturnFromGraveyard') {
+        this.moveGraveToHand(owner, Math.max(1, effect.value), effect.data);
+      } else if (effect.id === 'OnDestroyed_ShieldToHand') {
+        this.moveShieldToHand(owner);
+      } else if (effect.id === 'OnDestroyed_ShieldToGrave') {
+        this.moveShieldToGrave(owner);
       }
     }
   }
@@ -965,6 +994,26 @@ export class DuelGame {
     if (instance === undefined) {
       return;
     }
+    instance.zone = 'Graveyard';
+    player.graveyard.push(instance);
+  }
+
+  private moveShieldToHand(player: Player): void {
+    const shield = player.shields.shift();
+    if (shield === undefined) {
+      return;
+    }
+    const instance = new CardInstance(shield, player);
+    instance.zone = 'Hand';
+    player.hand.push(instance);
+  }
+
+  private moveShieldToGrave(player: Player): void {
+    const shield = player.shields.shift();
+    if (shield === undefined) {
+      return;
+    }
+    const instance = new CardInstance(shield, player);
     instance.zone = 'Graveyard';
     player.graveyard.push(instance);
   }

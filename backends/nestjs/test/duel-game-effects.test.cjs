@@ -48,6 +48,14 @@ function addToHand(player, definition) {
   return instance;
 }
 
+function addCreature(player, definition, { tapped = false } = {}) {
+  const instance = new CardInstance(definition, player);
+  instance.zone = 'BattleZone';
+  instance.isTapped = tapped;
+  player.battleZone.push(instance);
+  return instance;
+}
+
 test('on-play draw resolves after the creature enters the battle zone', () => {
   const { game, player1 } = mainGame();
   const top = player1.deck[0];
@@ -125,4 +133,95 @@ test('supported destruction replacement returns a defeated creature to its owner
   assert.equal(protectedCard.zone, 'Hand');
   assert.equal(player2.hand.at(-1), protectedCard);
   assert.equal(player2.graveyard.includes(protectedCard), false);
+});
+
+test('destruction mana effect moves mana from both players to their graveyards', () => {
+  const { game, player1, player2 } = mainGame();
+  addMana(player1, card('P1 Mana'));
+  addMana(player2, card('P2 Mana'));
+  addCreature(player1, card('Attacker', { power: 5000 }));
+  const victim = addCreature(player2, card('Mana Destroyer', {
+    effects: [{
+      id: 'OnDestroyed_DestroyMana',
+      target: 'None',
+      value: 1,
+      data: '',
+    }],
+  }), { tapped: true });
+
+  game.attackCreature(0, 0);
+
+  assert.equal(player1.manaZone.length, 0);
+  assert.equal(player2.manaZone.length, 0);
+  assert.equal(player1.graveyard[0].card.name, 'P1 Mana');
+  assert.equal(player2.graveyard.some((instance) => instance === victim), true);
+  assert.equal(player2.graveyard.some((instance) => instance.card.name === 'P2 Mana'), true);
+});
+
+test('destruction mass effect destroys every creature under its power limit', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = addCreature(player1, card('Attacker', { power: 5000 }));
+  const weak = addCreature(player1, card('Weak Ally', { power: 2000 }));
+  const victim = addCreature(player2, card('Mass Destroyer', {
+    power: 1000,
+    effects: [{
+      id: 'OnDestroyed_DestroyAllPowerAtMost',
+      target: 'None',
+      value: 3000,
+      data: '',
+    }],
+  }), { tapped: true });
+
+  game.attackCreature(0, 0);
+
+  assert.equal(victim.zone, 'Graveyard');
+  assert.equal(weak.zone, 'Graveyard');
+  assert.equal(attacker.zone, 'BattleZone');
+});
+
+test('destruction trigger can return a matching graveyard card', () => {
+  const { game, player1, player2 } = mainGame();
+  addCreature(player1, card('Attacker', { power: 5000 }));
+  const buriedSpell = new CardInstance(card('Buried Spell', { cardType: 'Spell' }), player2);
+  buriedSpell.zone = 'Graveyard';
+  player2.graveyard.push(buriedSpell);
+  const victim = addCreature(player2, card('Recovery Creature', {
+    effects: [{
+      id: 'OnDestroyed_ReturnFromGraveyard',
+      target: 'None',
+      value: 1,
+      data: 'Spell',
+    }],
+  }), { tapped: true });
+
+  game.attackCreature(0, 0);
+
+  assert.equal(victim.zone, 'Graveyard');
+  assert.equal(player2.hand.at(-1), buriedSpell);
+  assert.equal(buriedSpell.zone, 'Hand');
+});
+
+test('destruction hand and shield effects resolve in card order', () => {
+  const { game, player1, player2 } = mainGame();
+  addCreature(player1, card('Attacker', { power: 5000 }));
+  const victim = addCreature(player2, card('Hand Reset Creature', {
+    effects: [
+      { id: 'OnDestroyed_DiscardHand', target: 'None', value: 0, data: '' },
+      { id: 'OnDestroyed_ShieldToHand', target: 'None', value: 0, data: '' },
+      { id: 'OnDestroyed_ShieldToGrave', target: 'None', value: 0, data: '' },
+    ],
+  }), { tapped: true });
+  const handShield = card('First Shield');
+  const graveShield = card('Second Shield');
+  player2.shields.length = 0;
+  player2.shields.push(handShield, graveShield);
+
+  game.attackCreature(0, 0);
+
+  assert.equal(victim.zone, 'Graveyard');
+  assert.equal(player1.hand.length, 0);
+  assert.equal(player2.hand.length, 1);
+  assert.equal(player2.hand[0].card, handShield);
+  assert.equal(player2.graveyard.some((instance) => instance.card === graveShield), true);
+  assert.equal(player2.shieldCount, 0);
 });
