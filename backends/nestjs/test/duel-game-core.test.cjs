@@ -91,13 +91,13 @@ test('rejects a card with unported effects without spending mana or removing it 
   game.draw();
   const fireMana = new CardInstance(card('Mana'), player1);
   const effectCard = new CardInstance(
-    card('EffectCreature', { effects: [{ id: 'OnPlay_Draw', target: 'None', value: 1, data: '' }] }),
+    card('EffectCreature', { effects: [{ id: 'OnPlay_TapCreature', target: 'OpponentCreature', value: 0, data: '' }] }),
     player1,
   );
   player1.manaZone.push(fireMana);
   player1.hand[0] = effectCard;
 
-  assert.throws(() => game.summonCreature(0), /does not yet support effects/);
+  assert.throws(() => game.summonCreature(0), /does not yet support effect/);
   assert.equal(player1.hand[0], effectCard);
   assert.equal(fireMana.isTapped, false);
 });

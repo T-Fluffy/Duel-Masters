@@ -1,6 +1,23 @@
 import { Card, CardInstance, GamePhase, Player } from './model';
 import { RuleViolationError } from './rule-violation';
 
+const supportedEffectIds = new Set([
+  'CostDecrease_Cast_All',
+  'CostDecrease_Summon_All',
+  'CostDecrease_Summon_ByRace',
+  'CostIncrease_Cast_ByCiv',
+  'CostIncrease_Summon_ByCiv',
+  'OnDestroyed_Draw',
+  'OnDestroyed_ToHand',
+  'OnDestroyed_ToMana',
+  'OnPlay_ChargeMana',
+  'OnPlay_Draw',
+  'PowerAttacker_AttackBoost',
+  'Spell_ChargeMana',
+  'Spell_Draw',
+  'StaticPower_AlwaysBoost',
+]);
+
 export class DuelGame {
   private activeIndex = 0;
   private manaChargedThisTurn = false;
@@ -164,7 +181,7 @@ export class DuelGame {
   }
 
   canAfford(player: Player, card: Card): boolean {
-    return player.untappedMana.length >= this.cardManaCost(card);
+    return player.untappedMana.length >= this.cardManaCost(player, card);
   }
 
   canPlay(player: Player, card: Card): boolean {
@@ -213,13 +230,15 @@ export class DuelGame {
     if (card.hasKeyword('SummonRequiresSpellCast') && !this.castSpellThisTurn) {
       throw new RuleViolationError(`You can summon '${card.name}' only if you have cast a spell this turn.`);
     }
-    this.rejectUnimplementedEffects(card);
+    this.ensureBattleEffectsSupported();
+    this.ensureEffectsSupported(card);
 
     this.payManaFor(this.activePlayer, card);
     this.activePlayer.hand.splice(handIndex, 1);
     instance.zone = 'BattleZone';
     instance.isSummoningSick = !card.hasKeyword('SpeedAttacker');
     this.activePlayer.battleZone.push(instance);
+    this.resolveBattleZoneEntry(instance);
     return instance;
   }
 
@@ -234,7 +253,8 @@ export class DuelGame {
     if (instance.card.cardType !== 'Spell') {
       throw new RuleViolationError(`'${instance.card.name}' is not a spell.`);
     }
-    this.rejectUnimplementedEffects(instance.card);
+    this.ensureBattleEffectsSupported();
+    this.ensureEffectsSupported(instance.card);
 
     this.payManaFor(this.activePlayer, instance.card);
     this.activePlayer.hand.splice(handIndex, 1);
@@ -246,6 +266,7 @@ export class DuelGame {
       this.activePlayer.graveyard.push(instance);
     }
     this.castSpellThisTurn = true;
+    this.resolveSpellEffects(this.activePlayer, instance);
     return instance;
   }
 
@@ -350,7 +371,7 @@ export class DuelGame {
         `'${instance.card.name}' is an Evolution creature and cannot be summoned from a shield trigger.`,
       );
     }
-    this.rejectUnimplementedEffects(instance.card);
+    this.ensureEffectsSupported(instance.card);
 
     this.pendingShieldTriggers.splice(this.pendingShieldTriggers.indexOf(instance), 1);
     if (this.pendingShieldTriggers.length === 0) {
@@ -362,12 +383,16 @@ export class DuelGame {
       instance.isTapped = false;
       instance.isSummoningSick = !instance.card.hasKeyword('SpeedAttacker');
       owner.battleZone.push(instance);
+      this.resolveBattleZoneEntry(instance);
     } else if (instance.card.hasKeyword('Charger')) {
       instance.zone = 'ManaZone';
       owner.manaZone.push(instance);
     } else {
       instance.zone = 'Graveyard';
       owner.graveyard.push(instance);
+    }
+    if (instance.card.cardType === 'Spell') {
+      this.resolveSpellEffects(owner, instance);
     }
     return instance;
   }
@@ -377,12 +402,50 @@ export class DuelGame {
     this.shieldTriggerOwner = null;
   }
 
-  private cardManaCost(card: Card): number {
-    return Math.max(1, card.manaCost);
+  private cardManaCost(player: Player, card: Card): number {
+    let cost = card.manaCost;
+    const isSpell = card.cardType === 'Spell';
+
+    for (const creature of player.battleZone) {
+      for (const effect of creature.card.effects) {
+        if (isSpell && effect.id === 'CostDecrease_Cast_All') {
+          cost -= effect.value;
+        } else if (!isSpell && effect.id === 'CostDecrease_Summon_All') {
+          cost -= effect.value;
+        } else if (
+          !isSpell
+          && effect.id === 'CostDecrease_Summon_ByRace'
+          && this.raceMatches(card.race, effect.data)
+        ) {
+          cost -= effect.value;
+        }
+      }
+    }
+
+    for (const source of [this.player1, this.player2]) {
+      for (const creature of source.battleZone) {
+        for (const effect of creature.card.effects) {
+          if (
+            isSpell
+            && effect.id === 'CostIncrease_Cast_ByCiv'
+            && this.civilizationMatches(card.civilization, effect.data)
+          ) {
+            cost += effect.value;
+          } else if (
+            !isSpell
+            && effect.id === 'CostIncrease_Summon_ByCiv'
+            && this.civilizationMatches(card.civilization, effect.data)
+          ) {
+            cost += effect.value;
+          }
+        }
+      }
+    }
+    return Math.max(1, cost);
   }
 
   private payManaFor(player: Player, card: Card): void {
-    const cost = this.cardManaCost(card);
+    const cost = this.cardManaCost(player, card);
     const available = player.untappedMana;
     if (available.length < cost) {
       throw new RuleViolationError(
@@ -487,17 +550,31 @@ export class DuelGame {
 
   private ensureBattleEffectsSupported(): void {
     const board = [...this.player1.battleZone, ...this.player2.battleZone];
-    const unsupported = board.find((creature) => creature.card.effects.length > 0);
-    if (unsupported) {
+    const unsupported = board
+      .flatMap((creature) =>
+        creature.card.effects
+          .filter((effect) => !supportedEffectIds.has(effect.id))
+          .map((effect) => ({ creature, effect })))
+      [0];
+    if (unsupported !== undefined) {
       throw new RuleViolationError(
-        `Combat is not yet supported when '${unsupported.card.name}' has card effects.`,
+        `The NestJS rules engine does not yet support effect '${unsupported.effect.id}' on '${unsupported.creature.card.name}'.`,
+      );
+    }
+  }
+
+  private ensureEffectsSupported(card: Card): void {
+    const unsupported = card.effects.find((effect) => !supportedEffectIds.has(effect.id));
+    if (unsupported !== undefined) {
+      throw new RuleViolationError(
+        `The NestJS rules engine does not yet support effect '${unsupported.id}' on '${card.name}'.`,
       );
     }
   }
 
   private battle(attacker: CardInstance, defender: CardInstance): void {
-    const attackerPower = attacker.card.power + attacker.tempPower + attacker.tempAttackPower;
-    const defenderPower = defender.card.power + defender.tempPower;
+    const attackerPower = this.currentPower(attacker) + this.attackPowerBoost(attacker);
+    const defenderPower = this.currentPower(defender);
     if (attackerPower > defenderPower) {
       this.destroyCreature(defender);
     } else if (defenderPower > attackerPower) {
@@ -529,8 +606,23 @@ export class DuelGame {
     creature.isTapped = false;
     creature.isSummoningSick = false;
     creature.tempPower = 0;
+    if (creature.card.effects.some((effect) => effect.id === 'OnDestroyed_ToHand')) {
+      creature.zone = 'Hand';
+      owner.hand.push(creature);
+      return;
+    }
+    if (creature.card.effects.some((effect) => effect.id === 'OnDestroyed_ToMana')) {
+      creature.zone = 'ManaZone';
+      owner.manaZone.push(creature);
+      return;
+    }
     creature.zone = 'Graveyard';
     owner.graveyard.push(creature);
+    for (const effect of creature.card.effects) {
+      if (effect.id === 'OnDestroyed_Draw') {
+        this.drawToHand(owner, Math.max(0, effect.value));
+      }
+    }
   }
 
   private breakShields(defender: Player, count: number): void {
@@ -554,12 +646,59 @@ export class DuelGame {
     }
   }
 
-  private rejectUnimplementedEffects(card: Card): void {
-    if (card.effects.length > 0) {
-      throw new RuleViolationError(
-        `The NestJS rules engine does not yet support effects on '${card.name}'.`,
-      );
+  private resolveBattleZoneEntry(instance: CardInstance): void {
+    for (const effect of instance.card.effects) {
+      if (effect.id === 'OnPlay_Draw') {
+        this.drawToHand(instance.owner!, Math.max(0, effect.value));
+      } else if (effect.id === 'OnPlay_ChargeMana') {
+        this.chargeTopOfDeck(instance.owner!);
+      }
     }
+  }
+
+  private resolveSpellEffects(actor: Player, spell: CardInstance): void {
+    for (const effect of spell.card.effects) {
+      if (effect.id === 'Spell_Draw') {
+        this.drawToHand(actor, Math.max(0, effect.value));
+      } else if (effect.id === 'Spell_ChargeMana') {
+        this.chargeTopOfDeck(actor);
+      }
+    }
+  }
+
+  private chargeTopOfDeck(player: Player): void {
+    const topCard = player.deck.shift();
+    if (topCard === undefined) {
+      return;
+    }
+    const instance = new CardInstance(topCard, player);
+    instance.zone = 'ManaZone';
+    player.manaZone.push(instance);
+  }
+
+  private currentPower(creature: CardInstance): number {
+    return creature.card.power
+      + creature.tempPower
+      + creature.card.effects.reduce(
+        (power, effect) => power + (effect.id === 'StaticPower_AlwaysBoost' ? effect.value : 0),
+        0,
+      );
+  }
+
+  private attackPowerBoost(creature: CardInstance): number {
+    return creature.tempAttackPower
+      + creature.card.effects.reduce(
+        (power, effect) => power + (effect.id === 'PowerAttacker_AttackBoost' ? effect.value : 0),
+        0,
+      );
+  }
+
+  private raceMatches(race: string, filter: string): boolean {
+    return filter.trim().length === 0 || race.toLowerCase().includes(filter.toLowerCase());
+  }
+
+  private civilizationMatches(civilization: string, filter: string): boolean {
+    return filter.trim().length === 0 || civilization.toLowerCase() === filter.toLowerCase();
   }
 
   private drawToHand(player: Player, amount: number): void {

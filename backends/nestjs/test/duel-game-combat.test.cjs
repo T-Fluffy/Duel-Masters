@@ -117,7 +117,7 @@ test('combat refuses boards with unported effects before changing state', () => 
   }));
   player2.shields.push(card('Shield'));
 
-  assert.throws(() => game.attackPlayer(0), /Combat is not yet supported/);
+  assert.throws(() => game.attackPlayer(0), /does not yet support effect/);
   assert.equal(attacker.isTapped, false);
   assert.equal(player2.shieldCount, 1);
 });

@@ -215,9 +215,11 @@ for the planned TypeScript engine. Its isolated database can be populated from
 .NET by the explicit import script.
 The TypeScript engine now has core turn flow, drawing, mana charging, basic
 summoning, no-effect spells, direct attacks, blockers, battles, and basic shield
-triggers. Cards with unported effects are rejected rather than silently resolved
-incorrectly. NestJS is not yet a playable match backend: card-effect parity, AI,
-Socket.IO match lifecycle, and selectable Godot transport remain in progress.
+triggers. It also handles basic draw/charge effects, supported cost modifiers,
+Power Attacker, and destruction replacements. Cards with other unported effects
+are rejected rather than silently resolved incorrectly. NestJS is not yet a
+playable match backend: full card-effect parity, AI, Socket.IO match lifecycle,
+and selectable Godot transport remain in progress.
 The .NET backend remains the working default until NestJS passes parity and
 end-to-end testing. Spring Boot remains a scaffold.
 
