@@ -9,14 +9,17 @@ function card(name, {
   keywords = [],
   cardType = 'Creature',
   effects = [],
+  civilization = 'Fire',
+  race = '',
 } = {}) {
   return new Card({
     id: name,
     name,
-    civilization: 'Fire',
+    civilization,
     cardType,
     manaCost: 1,
     power,
+    race,
     keywords,
     effects,
   });
@@ -92,6 +95,90 @@ test('blocker intercepts and battles, and illegal targets leave combat state unc
   assert.equal(attacker.zone, 'Graveyard');
   assert.equal(blocker.isTapped, true);
   assert.equal(player2.shieldCount, 1);
+});
+
+test('static race aura increases another matching creature power', () => {
+  const { game, player1, player2 } = mainGame();
+  const dragon = putCreature(player1, card('Dragon', { power: 3000, race: 'Dragon' }));
+  putCreature(player1, card('Dragon Aura', {
+    effects: [{
+      id: 'StaticPower_AuraRace',
+      target: 'None',
+      value: 1000,
+      data: 'dragon',
+    }],
+  }));
+  const defender = putCreature(player2, card('Defender', { power: 3500 }), { tapped: true });
+
+  game.attackCreature(0, 0);
+
+  assert.equal(defender.zone, 'Graveyard');
+  assert.equal(dragon.zone, 'BattleZone');
+});
+
+test('always-on power counts matching allies and race requirements', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Growing Creature', {
+    power: 3000,
+    effects: [
+      {
+        id: 'StaticPower_AlwaysPerOtherCreature',
+        target: 'None',
+        value: 500,
+        data: 'Dragon',
+      },
+      {
+        id: 'StaticPower_AlwaysWhileHaveRace',
+        target: 'None',
+        value: 500,
+        data: 'Dragon',
+      },
+    ],
+  }));
+  putCreature(player1, card('Dragon Ally', { race: 'Dragon' }));
+  const defender = putCreature(player2, card('Defender', { power: 3900 }), { tapped: true });
+
+  game.attackCreature(0, 0);
+
+  assert.equal(defender.zone, 'Graveyard');
+  assert.equal(attacker.zone, 'BattleZone');
+});
+
+test('attack-only static power uses matching allies and graveyard civilizations', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Graveyard Fighter', {
+    power: 3000,
+    effects: [
+      {
+        id: 'StaticPower_AttackPerOtherCreature',
+        target: 'None',
+        value: 1000,
+        data: 'Dragon',
+      },
+      {
+        id: 'StaticPower_AttackPerGraveyardCiv',
+        target: 'None',
+        value: 1000,
+        data: 'Water',
+      },
+      {
+        id: 'StaticPower_AttackWhileHaveRace',
+        target: 'None',
+        value: 500,
+        data: 'Dragon',
+      },
+    ],
+  }));
+  putCreature(player1, card('Dragon Ally', { race: 'Dragon' }));
+  const buried = new CardInstance(card('Buried Water Card', { civilization: 'Water' }), player1);
+  buried.zone = 'Graveyard';
+  player1.graveyard.push(buried);
+  const defender = putCreature(player2, card('Defender', { power: 5000 }), { tapped: true });
+
+  game.attackCreature(0, 0);
+
+  assert.equal(defender.zone, 'Graveyard');
+  assert.equal(attacker.zone, 'BattleZone');
 });
 
 test('attack restrictions and summoning sickness are checked before tapping the creature', () => {

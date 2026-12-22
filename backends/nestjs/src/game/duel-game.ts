@@ -46,7 +46,13 @@ const supportedEffectIds = new Set([
   'Spell_SearchToMana',
   'Spell_TapCreature',
   'Spell_UntapOwnCreature',
+  'StaticPower_AuraRace',
+  'StaticPower_AlwaysPerOtherCreature',
+  'StaticPower_AlwaysWhileHaveRace',
   'StaticPower_AlwaysBoost',
+  'StaticPower_AttackPerGraveyardCiv',
+  'StaticPower_AttackPerOtherCreature',
+  'StaticPower_AttackWhileHaveRace',
 ]);
 
 export interface CreatureTarget {
@@ -1042,20 +1048,63 @@ export class DuelGame {
   }
 
   private currentPower(creature: CardInstance): number {
-    return creature.card.power
-      + creature.tempPower
-      + creature.card.effects.reduce(
-        (power, effect) => power + (effect.id === 'StaticPower_AlwaysBoost' ? effect.value : 0),
-        0,
-      );
+    const owner = creature.owner;
+    const auraPower = [this.player1, this.player2]
+      .flatMap((player) => player.battleZone)
+      .filter((other) => other !== creature)
+      .flatMap((other) => other.card.effects
+        .filter((effect) => effect.id === 'StaticPower_AuraRace'
+          && this.raceMatches(creature.card.race, effect.data)))
+      .reduce((power, effect) => power + effect.value, 0);
+    const staticPower = creature.card.effects.reduce((power, effect) => {
+      if (effect.id === 'StaticPower_AlwaysBoost') {
+        return power + effect.value;
+      }
+      if (effect.id === 'StaticPower_AlwaysPerOtherCreature' && owner !== null) {
+        const matchingCreatures = owner.battleZone.filter((other) =>
+          other !== creature
+          && (effect.data.trim().length === 0 || this.raceMatches(other.card.race, effect.data)));
+        return power + matchingCreatures.length * effect.value;
+      }
+      if (effect.id === 'StaticPower_AlwaysWhileHaveRace'
+        && owner !== null
+        && effect.data.trim().length > 0
+        && owner.battleZone.some((other) => this.raceMatches(other.card.race, effect.data))) {
+        return power + effect.value;
+      }
+      return power;
+    }, 0);
+
+    return creature.card.power + creature.tempPower + auraPower + staticPower;
   }
 
   private attackPowerBoost(creature: CardInstance): number {
-    return creature.tempAttackPower
-      + creature.card.effects.reduce(
-        (power, effect) => power + (effect.id === 'PowerAttacker_AttackBoost' ? effect.value : 0),
-        0,
-      );
+    const owner = creature.owner;
+    return creature.tempAttackPower + creature.card.effects.reduce((power, effect) => {
+      if (effect.id === 'PowerAttacker_AttackBoost') {
+        return power + effect.value;
+      }
+      if (effect.id === 'StaticPower_AttackPerGraveyardCiv'
+        && owner !== null
+        && effect.data.trim().length > 0) {
+        const matchingCards = owner.graveyard.filter((instance) =>
+          this.civilizationMatches(instance.card.civilization, effect.data));
+        return power + matchingCards.length * effect.value;
+      }
+      if (effect.id === 'StaticPower_AttackPerOtherCreature' && owner !== null) {
+        const matchingCreatures = owner.battleZone.filter((other) =>
+          other !== creature
+          && (effect.data.trim().length === 0 || this.raceMatches(other.card.race, effect.data)));
+        return power + matchingCreatures.length * effect.value;
+      }
+      if (effect.id === 'StaticPower_AttackWhileHaveRace'
+        && owner !== null
+        && effect.data.trim().length > 0
+        && owner.battleZone.some((other) => this.raceMatches(other.card.race, effect.data))) {
+        return power + effect.value;
+      }
+      return power;
+    }, 0);
   }
 
   private raceMatches(race: string, filter: string): boolean {
