@@ -12,6 +12,11 @@ export const civilizations = [
 export type Civilization = (typeof civilizations)[number];
 export type CardType = 'Creature' | 'Spell' | 'EvolutionCreature';
 export type GamePhase = 'Untap' | 'Draw' | 'Main' | 'End';
+export type AttackDecisionKind =
+  | 'LookAtShields'
+  | 'SearchToHand'
+  | 'DestroyCreature'
+  | 'DestroyPowerAtMost';
 export type Zone =
   | 'Deck'
   | 'Hand'

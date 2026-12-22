@@ -45,18 +45,20 @@ random hand discard, opponent sacrifice, multi-target return spells,
 draw/charge effects, selected destruction triggers, attack-tap and
 blocked/unblocked triggers, race-based shield breaking, Turbo Speed Attacker
 aura, supported cost modifiers, continuous and attack-time power modifiers,
-Power Attacker, and destruction replacements. Cards with other unported effects
-are rejected. Full card-effect parity, AI, Socket.IO, and Godot transport
-selection remain outstanding. Spring Boot remains a scaffold.
+Power Attacker, destruction replacements, and versioned game snapshot/restore
+for the implemented rules, including random state and pending attack or shield
+choices. Cards with other unported effects are rejected. Full card-effect
+parity, AI, Socket.IO, and Godot transport selection remain outstanding. Spring
+Boot remains a scaffold.
 
 ## Planned NestJS port
 
 NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
-persistence foundation and the first core turn/action rules are in place. The
-remaining work is to complete combat, card effects, snapshots, and AI in
-TypeScript, implement authoritative matches, and expose them over Socket.IO.
-Godot will be able to select Socket.IO or its existing SignalR transport; .NET
-remains available until parity testing is complete.
+persistence foundation, core combat rules, and versioned game snapshot/restore
+are in place. The remaining work is to complete card-effect parity and AI in
+TypeScript, implement authoritative matches and reconnect flows, and expose
+them over Socket.IO. Godot will be able to select Socket.IO or its existing
+SignalR transport; .NET remains available until parity testing is complete.
 
 NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`
 volume. The existing .NET database and `backends_pgdata` volume remain

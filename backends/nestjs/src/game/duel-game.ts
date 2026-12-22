@@ -1,5 +1,19 @@
-import { Card, CardInstance, GamePhase, Player } from './model';
+import {
+  Card,
+  CardInstance,
+  GamePhase,
+  Player,
+} from './model';
 import { RuleViolationError } from './rule-violation';
+import { SnapshotRandom } from './snapshot-random';
+import { gameSnapshotVersion } from './snapshot';
+import type { AttackDecisionKind } from './model';
+import type {
+  DuelGameSnapshot,
+  SnapshotAttackDecision,
+  SnapshotInstance,
+  SnapshotPlayer,
+} from './snapshot';
 
 const supportedEffectIds = new Set([
   'CostDecrease_Cast_All',
@@ -79,12 +93,6 @@ export interface CreatureTarget {
   index: number;
 }
 
-export type AttackDecisionKind =
-  | 'LookAtShields'
-  | 'SearchToHand'
-  | 'DestroyCreature'
-  | 'DestroyPowerAtMost';
-
 type AttackContinuation =
   | { kind: 'PlayerAttack'; attacker: CardInstance; blocker?: CardInstance }
   | { kind: 'CreatureAttack'; attacker: CardInstance; target: CardInstance };
@@ -106,15 +114,318 @@ export class DuelGame {
   private attackContinuation: AttackContinuation | null = null;
   private phase: GamePhase = 'Untap';
   private turnNumber = 1;
+  private readonly random: () => number;
+  private readonly snapshotRandom: SnapshotRandom | null;
 
   constructor(
     readonly player1: Player,
     readonly player2: Player,
-    private readonly random: () => number = Math.random,
+    random: (() => number) | SnapshotRandom = new SnapshotRandom(),
   ) {
     if (player1 === player2) {
       throw new Error('A duel requires two different players.');
     }
+    if (random instanceof SnapshotRandom) {
+      this.snapshotRandom = random;
+      this.random = () => random.next();
+    } else {
+      this.snapshotRandom = null;
+      this.random = random;
+    }
+  }
+
+  captureSnapshot(): DuelGameSnapshot {
+    if (this.snapshotRandom === null) {
+      throw new Error('This game uses a random source that cannot be snapshotted.');
+    }
+
+    const cardKeys = new Map<Card, string>();
+    const instanceIds = new Map<CardInstance, string>();
+    const cards: DuelGameSnapshot['cards'] = [];
+    const instances: SnapshotInstance[] = [];
+    const playerIndex = (player: Player): number => {
+      if (player === this.player1) {
+        return 0;
+      }
+      if (player === this.player2) {
+        return 1;
+      }
+      throw new Error('Game state references a player outside this duel.');
+    };
+    const addCard = (card: Card): string => {
+      const existing = cardKeys.get(card);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const key = `c${cards.length}`;
+      cardKeys.set(card, key);
+      cards.push({
+        key,
+        id: card.id,
+        name: card.name,
+        civilization: card.civilization,
+        cardType: card.cardType,
+        manaCost: card.manaCost,
+        power: card.power,
+        race: card.race,
+        keywords: [...card.keywords],
+        effects: card.effects.map((effect) => ({ ...effect })),
+        evolutionOf: card.evolutionOf,
+        tapAbilities: card.tapAbilities.map((effect) => ({ ...effect })),
+        crewCivilization: card.crewCivilization,
+      });
+      return key;
+    };
+    const addInstance = (instance: CardInstance): string => {
+      const existing = instanceIds.get(instance);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const id = `i${instances.length}`;
+      instanceIds.set(instance, id);
+      const state: SnapshotInstance = {
+        id,
+        cardKey: addCard(instance.card),
+        ownerIndex: instance.owner === null ? null : playerIndex(instance.owner),
+        zone: instance.zone,
+        isTapped: instance.isTapped,
+        isSummoningSick: instance.isSummoningSick,
+        attackedThisTurn: instance.attackedThisTurn,
+        tempPower: instance.tempPower,
+        tempAttackPower: instance.tempAttackPower,
+        tempKeywords: [...instance.tempKeywords],
+        underneathIds: [],
+      };
+      instances.push(state);
+      state.underneathIds = instance.underneath.map(addInstance);
+      return id;
+    };
+    const capturePlayer = (player: Player): SnapshotPlayer => ({
+      name: player.name,
+      deckCardKeys: player.deck.map(addCard),
+      shieldCardKeys: player.shields.map(addCard),
+      handInstanceIds: player.hand.map(addInstance),
+      manaInstanceIds: player.manaZone.map(addInstance),
+      battleInstanceIds: player.battleZone.map(addInstance),
+      graveyardInstanceIds: player.graveyard.map(addInstance),
+      hasLost: player.hasLost,
+    });
+
+    const players = [capturePlayer(this.player1), capturePlayer(this.player2)];
+    const pendingShieldTriggerIds = this.pendingShieldTriggers.map(addInstance);
+    const attackDecision: SnapshotAttackDecision | null = this.attackDecision === null
+      ? null
+      : {
+        kind: this.attackDecision.kind,
+        sourceId: addInstance(this.attackDecision.source),
+        value: this.attackDecision.value,
+        targetIds: this.attackDecision.targets.map(addInstance),
+      };
+    let attackContinuation: DuelGameSnapshot['attackContinuation'] = null;
+    if (this.attackContinuation?.kind === 'PlayerAttack') {
+      attackContinuation = {
+        kind: 'PlayerAttack',
+        attackerId: addInstance(this.attackContinuation.attacker),
+        blockerId: this.attackContinuation.blocker === undefined
+          ? null
+          : addInstance(this.attackContinuation.blocker),
+      };
+    } else if (this.attackContinuation?.kind === 'CreatureAttack') {
+      attackContinuation = {
+        kind: 'CreatureAttack',
+        attackerId: addInstance(this.attackContinuation.attacker),
+        targetId: addInstance(this.attackContinuation.target),
+      };
+    }
+
+    return {
+      version: gameSnapshotVersion,
+      cards,
+      instances,
+      players,
+      activeIndex: this.activeIndex,
+      phase: this.phase,
+      turnNumber: this.turnNumber,
+      manaChargedThisTurn: this.manaChargedThisTurn,
+      hasAttackedThisTurn: this.hasAttackedThisTurn,
+      castSpellThisTurn: this.castSpellThisTurn,
+      winnerIndex: this.winner === null ? null : playerIndex(this.winner),
+      randomState: this.snapshotRandom.captureState(),
+      pendingShieldTriggerIds,
+      shieldTriggerOwnerIndex: this.shieldTriggerOwner === null
+        ? null
+        : playerIndex(this.shieldTriggerOwner),
+      attackDecision,
+      attackContinuation,
+    };
+  }
+
+  static restoreSnapshot(snapshot: DuelGameSnapshot): DuelGame {
+    if (snapshot === null || typeof snapshot !== 'object') {
+      throw new TypeError('A game snapshot is required.');
+    }
+    if (snapshot.version !== gameSnapshotVersion) {
+      throw new Error(`Unsupported duel snapshot version ${snapshot.version}.`);
+    }
+    if (!Array.isArray(snapshot.players) || snapshot.players.length !== 2) {
+      throw new Error('A duel snapshot must contain exactly two players.');
+    }
+    if (!Array.isArray(snapshot.cards) || !Array.isArray(snapshot.instances)
+      || !Array.isArray(snapshot.pendingShieldTriggerIds)) {
+      throw new Error('Snapshot cards, instances, and pending triggers must be arrays.');
+    }
+    for (const player of snapshot.players) {
+      if (player === null || typeof player.name !== 'string'
+        || !Array.isArray(player.deckCardKeys)
+        || !Array.isArray(player.shieldCardKeys)
+        || !Array.isArray(player.handInstanceIds)
+        || !Array.isArray(player.manaInstanceIds)
+        || !Array.isArray(player.battleInstanceIds)
+        || !Array.isArray(player.graveyardInstanceIds)) {
+        throw new Error('Snapshot contains an invalid player state.');
+      }
+    }
+    const cards = new Map<string, Card>();
+    for (const state of snapshot.cards) {
+      if (state === null || typeof state.key !== 'string'
+        || state.key.length === 0 || cards.has(state.key)) {
+        throw new Error(`Snapshot contains a duplicate or empty card key '${state?.key ?? ''}'.`);
+      }
+      cards.set(state.key, new Card({
+        id: state.id,
+        name: state.name,
+        civilization: state.civilization,
+        cardType: state.cardType,
+        manaCost: state.manaCost,
+        power: state.power,
+        race: state.race,
+        keywords: state.keywords,
+        effects: state.effects,
+        evolutionOf: state.evolutionOf,
+        tapAbilities: state.tapAbilities,
+        crewCivilization: state.crewCivilization,
+      }));
+    }
+    const getCard = (key: string): Card => {
+      const card = cards.get(key);
+      if (card === undefined) {
+        throw new Error(`Snapshot references missing card '${key}'.`);
+      }
+      return card;
+    };
+    const players = snapshot.players.map((state) =>
+      new Player(state.name, state.deckCardKeys.map(getCard)));
+    const getPlayer = (index: number): Player => {
+      if (index === 0 || index === 1) {
+        return players[index];
+      }
+      throw new Error('Snapshot contains an invalid player index.');
+    };
+    const getOwner = (index: number | null): Player | null =>
+      index === null ? null : getPlayer(index);
+    const random = new SnapshotRandom(snapshot.randomState);
+    const game = new DuelGame(players[0], players[1], random);
+    const instances = new Map<string, CardInstance>();
+    const validZones = new Set([
+      'Deck', 'Hand', 'ManaZone', 'BattleZone', 'Graveyard', 'Shields',
+      'ShieldZone', 'Underneath',
+    ]);
+
+    for (const state of snapshot.instances) {
+      if (state === null || typeof state.id !== 'string'
+        || state.id.length === 0 || instances.has(state.id)
+        || !Array.isArray(state.tempKeywords)
+        || !Array.isArray(state.underneathIds)) {
+        throw new Error(`Snapshot contains a duplicate or empty instance id '${state?.id ?? ''}'.`);
+      }
+      if (!validZones.has(state.zone)) {
+        throw new Error(`Snapshot contains invalid zone '${state.zone}'.`);
+      }
+      const instance = new CardInstance(getCard(state.cardKey), getOwner(state.ownerIndex));
+      instance.zone = state.zone;
+      instance.isTapped = state.isTapped;
+      instance.isSummoningSick = state.isSummoningSick;
+      instance.attackedThisTurn = state.attackedThisTurn;
+      instance.tempPower = state.tempPower;
+      instance.tempAttackPower = state.tempAttackPower;
+      for (const keyword of state.tempKeywords) {
+        instance.tempKeywords.add(keyword);
+      }
+      instances.set(state.id, instance);
+    }
+    const getInstance = (id: string): CardInstance => {
+      const instance = instances.get(id);
+      if (instance === undefined) {
+        throw new Error(`Snapshot references missing instance '${id}'.`);
+      }
+      return instance;
+    };
+    for (const state of snapshot.instances) {
+      getInstance(state.id).underneath.push(...state.underneathIds.map(getInstance));
+    }
+
+    for (let index = 0; index < players.length; index += 1) {
+      const state = snapshot.players[index];
+      const player = players[index];
+      player.shields.push(...state.shieldCardKeys.map(getCard));
+      player.hand.push(...state.handInstanceIds.map(getInstance));
+      player.manaZone.push(...state.manaInstanceIds.map(getInstance));
+      player.battleZone.push(...state.battleInstanceIds.map(getInstance));
+      player.graveyard.push(...state.graveyardInstanceIds.map(getInstance));
+      player.hasLost = state.hasLost;
+    }
+
+    if (snapshot.activeIndex !== 0 && snapshot.activeIndex !== 1) {
+      throw new Error('Snapshot contains an invalid active player.');
+    }
+    if (!['Untap', 'Draw', 'Main', 'End'].includes(snapshot.phase)
+      || !Number.isInteger(snapshot.turnNumber)
+      || snapshot.turnNumber < 1) {
+      throw new Error('Snapshot contains invalid turn state.');
+    }
+    game.activeIndex = snapshot.activeIndex;
+    game.phase = snapshot.phase;
+    game.turnNumber = snapshot.turnNumber;
+    game.manaChargedThisTurn = snapshot.manaChargedThisTurn;
+    game.hasAttackedThisTurn = snapshot.hasAttackedThisTurn;
+    game.castSpellThisTurn = snapshot.castSpellThisTurn;
+    game.winner = snapshot.winnerIndex === null ? null : getPlayer(snapshot.winnerIndex);
+    game.pendingShieldTriggers.push(...snapshot.pendingShieldTriggerIds.map(getInstance));
+    game.shieldTriggerOwner = snapshot.shieldTriggerOwnerIndex === null
+      ? null
+      : getPlayer(snapshot.shieldTriggerOwnerIndex);
+
+    if (snapshot.attackDecision !== null) {
+      const decision = snapshot.attackDecision;
+      if (!['LookAtShields', 'SearchToHand', 'DestroyCreature', 'DestroyPowerAtMost']
+        .includes(decision.kind)) {
+        throw new Error(`Snapshot contains invalid attack decision '${decision.kind}'.`);
+      }
+      game.attackDecision = {
+        kind: decision.kind,
+        source: getInstance(decision.sourceId),
+        value: decision.value,
+        targets: decision.targetIds.map(getInstance),
+      };
+    }
+    if (snapshot.attackContinuation?.kind === 'PlayerAttack') {
+      game.attackContinuation = {
+        kind: 'PlayerAttack',
+        attacker: getInstance(snapshot.attackContinuation.attackerId),
+        blocker: snapshot.attackContinuation.blockerId === null
+          ? undefined
+          : getInstance(snapshot.attackContinuation.blockerId),
+      };
+    } else if (snapshot.attackContinuation?.kind === 'CreatureAttack') {
+      game.attackContinuation = {
+        kind: 'CreatureAttack',
+        attacker: getInstance(snapshot.attackContinuation.attackerId),
+        target: getInstance(snapshot.attackContinuation.targetId),
+      };
+    } else if (snapshot.attackContinuation !== null) {
+      throw new Error('Snapshot contains an invalid attack continuation.');
+    }
+    return game;
   }
 
   get activePlayer(): Player {
