@@ -423,6 +423,148 @@ test('blocked attack trigger breaks one shield after the blocker battle', () => 
   assert.equal(player2.hand.at(-1).card, shield);
 });
 
+test('attack decisions pause the hit until the shield look is accepted', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Shield Looker', {
+    effects: [{
+      id: 'AttackTrigger_MayLookAtShields',
+      target: 'None',
+      value: 1,
+      data: '',
+    }],
+  }));
+  player2.shields.push(card('Shield'));
+
+  game.attackPlayer(0);
+
+  assert.equal(game.pendingAttackDecision, 'LookAtShields');
+  assert.equal(game.attackDecisionSource, attacker);
+  assert.equal(player2.shieldCount, 1);
+  assert.throws(() => game.endMainPhase(), /pending attack choice/);
+
+  game.acceptAttackLookAtShields([0]);
+
+  assert.equal(game.attackDecisionWindowActive, false);
+  assert.equal(player2.shieldCount, 0);
+});
+
+test('attack shield-look decision rejects an invalid selection without closing', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Shield Looker', {
+    effects: [{
+      id: 'AttackTrigger_MayLookAtShields',
+      target: 'None',
+      value: 2,
+      data: '',
+    }],
+  }));
+  player2.shields.push(card('Shield 1'), card('Shield 2'));
+
+  game.attackPlayer(0);
+
+  assert.throws(() => game.acceptAttackLookAtShields([0]), /exactly 2 distinct shields/);
+  assert.equal(game.attackDecisionWindowActive, true);
+  assert.equal(player2.shieldCount, 2);
+  game.declineAttackDecision();
+  assert.equal(player2.shieldCount, 1);
+});
+
+test('attack search choice takes the strongest card and resumes shield breaking', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Deck Searcher', {
+    effects: [{
+      id: 'AttackTrigger_MaySearchToHand',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }));
+  const weak = card('Weak Search Card', { power: 1000 });
+  const strong = card('Strong Search Card', { power: 9000 });
+  player1.deck.push(weak, strong);
+  player2.shields.push(card('Shield'));
+
+  game.attackPlayer(0);
+  assert.equal(game.pendingAttackDecision, 'SearchToHand');
+  game.acceptAttackSearchToHand();
+
+  assert.equal(player1.hand.at(-1).card, strong);
+  assert.equal(player1.deck.includes(weak), true);
+  assert.equal(player1.deck.includes(strong), false);
+  assert.equal(player2.shieldCount, 0);
+});
+
+test('power-capped attack destroy validates targets and resumes a creature battle', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Destroy Attacker', {
+    power: 7000,
+    effects: [{
+      id: 'AttackTrigger_MayDestroyPowerAtMost',
+      target: 'None',
+      value: 3000,
+      data: '',
+    }],
+  }));
+  const target = putCreature(player2, card('Attack Target', { power: 5000 }), { tapped: true });
+  const legalChoice = putCreature(player2, card('Legal Choice', { power: 2000 }));
+  const illegalChoice = putCreature(player2, card('Illegal Choice', { power: 4000 }));
+
+  game.attackCreature(0, 0);
+
+  assert.equal(game.pendingAttackDecision, 'DestroyPowerAtMost');
+  assert.deepEqual(game.attackDecisionTargets, [legalChoice]);
+  assert.throws(() => game.acceptAttackDestroy(player2, 2), /not a legal target/);
+  game.acceptAttackDestroy(player2, 1);
+
+  assert.equal(target.zone, 'Graveyard');
+  assert.equal(legalChoice.zone, 'Graveyard');
+  assert.equal(illegalChoice.zone, 'BattleZone');
+  assert.equal(game.attackDecisionWindowActive, false);
+});
+
+test('power-capped player attack destroys the chosen legal creature after shield break', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Power Destroyer', {
+    effects: [{
+      id: 'AttackTrigger_MayDestroyPowerAtMost',
+      target: 'None',
+      value: 2000,
+      data: '',
+    }],
+  }));
+  const victim = putCreature(player2, card('Victim', { power: 2000 }));
+  player2.shields.push(card('Shield'));
+
+  game.attackPlayer(0);
+  assert.equal(player2.shieldCount, 1);
+  game.acceptAttackDestroy(player2, 0);
+
+  assert.equal(player2.shieldCount, 0);
+  assert.equal(victim.zone, 'Graveyard');
+});
+
+test('unblocked destroy choice opens after the attack breaks a shield', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Unblocked Destroyer', {
+    effects: [{
+      id: 'AttackTrigger_UnblockedMayDestroy',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }));
+  const victim = putCreature(player2, card('Victim'));
+  player2.shields.push(card('Shield'));
+
+  game.attackPlayer(0);
+
+  assert.equal(player2.shieldCount, 0);
+  assert.equal(game.pendingAttackDecision, 'DestroyCreature');
+  game.declineAttackDecision();
+  assert.equal(victim.zone, 'BattleZone');
+  assert.equal(game.attackDecisionWindowActive, false);
+});
+
 test('attacks-each-turn creatures must attack when a legal attack exists', () => {
   const { game, player1, player2 } = mainGame();
   putCreature(player1, card('MustAttack', {

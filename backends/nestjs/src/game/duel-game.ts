@@ -20,10 +20,14 @@ const supportedEffectIds = new Set([
   'AttackTrigger_ChargeMana',
   'AttackTrigger_DiscardOpponentRandom',
   'AttackTrigger_Draw',
+  'AttackTrigger_MayDestroyPowerAtMost',
+  'AttackTrigger_MayLookAtShields',
+  'AttackTrigger_MaySearchToHand',
   'AttackTrigger_OpponentDiscardsHand',
   'AttackTrigger_ReturnFromGraveyard',
   'AttackTrigger_TapCreature',
   'AttackTrigger_UntapAllOwnExceptSelf',
+  'AttackTrigger_UnblockedMayDestroy',
   'BlockedTrigger_BreakOneShield',
   'Breaker_PerOtherRace',
   'OnPlay_ChargeMana',
@@ -33,6 +37,8 @@ const supportedEffectIds = new Set([
   'OnPlay_DestroyOwnCreature',
   'OnPlay_DestroyPowerAtMost',
   'OnPlay_FromGraveyardToMana',
+  'OnPlay_LookAtHand',
+  'OnPlay_LookAtShields',
   'OnPlay_ManaToGrave',
   'OnPlay_OpponentSacrifice',
   'OnPlay_ReturnFromGraveyard',
@@ -73,6 +79,16 @@ export interface CreatureTarget {
   index: number;
 }
 
+export type AttackDecisionKind =
+  | 'LookAtShields'
+  | 'SearchToHand'
+  | 'DestroyCreature'
+  | 'DestroyPowerAtMost';
+
+type AttackContinuation =
+  | { kind: 'PlayerAttack'; attacker: CardInstance; blocker?: CardInstance }
+  | { kind: 'CreatureAttack'; attacker: CardInstance; target: CardInstance };
+
 export class DuelGame {
   private activeIndex = 0;
   private manaChargedThisTurn = false;
@@ -81,6 +97,13 @@ export class DuelGame {
   private winner: Player | null = null;
   private shieldTriggerOwner: Player | null = null;
   private readonly pendingShieldTriggers: CardInstance[] = [];
+  private attackDecision: {
+    kind: AttackDecisionKind;
+    source: CardInstance;
+    value: number;
+    targets: CardInstance[];
+  } | null = null;
+  private attackContinuation: AttackContinuation | null = null;
   private phase: GamePhase = 'Untap';
   private turnNumber = 1;
 
@@ -141,6 +164,85 @@ export class DuelGame {
     return this.pendingShieldTriggers
       .map((trigger) => this.shieldTriggerOwner!.hand.indexOf(trigger))
       .filter((index) => index >= 0);
+  }
+
+  get attackDecisionWindowActive(): boolean {
+    return this.attackDecision !== null;
+  }
+
+  get pendingAttackDecision(): AttackDecisionKind | null {
+    return this.attackDecision?.kind ?? null;
+  }
+
+  get attackDecisionSource(): CardInstance | null {
+    return this.attackDecision?.source ?? null;
+  }
+
+  get attackDecisionValue(): number {
+    return this.attackDecision?.value ?? 0;
+  }
+
+  get attackDecisionShieldCount(): number {
+    return Math.max(1, this.attackDecision?.value ?? 0);
+  }
+
+  get attackDecisionTargets(): readonly CardInstance[] {
+    return this.attackDecision?.targets ?? [];
+  }
+
+  acceptAttackLookAtShields(shieldIndices: readonly number[]): void {
+    const decision = this.requireAttackDecision('LookAtShields');
+    const expectedCount = Math.max(1, decision.value);
+    if (shieldIndices.length !== expectedCount
+      || new Set(shieldIndices).size !== shieldIndices.length) {
+      throw new RuleViolationError(`You must name exactly ${expectedCount} distinct shields to look at.`);
+    }
+    const owner = decision.source.owner;
+    if (owner === null) {
+      throw new RuleViolationError('The attack decision has no owner.');
+    }
+    const defender = this.opponentOf(owner);
+    for (const index of shieldIndices) {
+      if (!Number.isInteger(index) || index < 0 || index >= defender.shieldCount) {
+        throw new RuleViolationError('That shield is not in the defender shield zone.');
+      }
+    }
+    this.closeAttackDecisionWindow();
+  }
+
+  acceptAttackSearchToHand(): void {
+    const decision = this.requireAttackDecision('SearchToHand');
+    const owner = decision.source.owner;
+    if (owner === null) {
+      throw new RuleViolationError('The attack decision has no owner.');
+    }
+    this.closeAttackDecisionWindow();
+    this.searchStrongestToHand(owner);
+  }
+
+  acceptAttackDestroy(owner: Player, index: number): void {
+    const decision = this.attackDecision;
+    if (decision === null
+      || (decision.kind !== 'DestroyCreature' && decision.kind !== 'DestroyPowerAtMost')) {
+      throw new RuleViolationError('The pending attack choice is not a destroy choice.');
+    }
+    if ((owner !== this.player1 && owner !== this.player2)
+      || !Number.isInteger(index)
+      || index < 0
+      || index >= owner.battleZone.length) {
+      throw new RuleViolationError('The target is out of range of the battle zone.');
+    }
+    const target = owner.battleZone[index];
+    if (!decision.targets.includes(target)) {
+      throw new RuleViolationError('That creature is not a legal target for this choice.');
+    }
+    this.closeAttackDecisionWindow();
+    this.destroyCreature(target);
+  }
+
+  declineAttackDecision(): void {
+    this.ensureAttackDecisionActive();
+    this.closeAttackDecisionWindow();
   }
 
   startGame(shuffle = true): void {
@@ -358,28 +460,19 @@ export class DuelGame {
     if (blockerIndex !== undefined) {
       this.requireReadyBlocker(this.opponent, blockerIndex, attacker);
     }
+    const blocker = blockerIndex === undefined
+      ? undefined
+      : this.opponent.battleZone[blockerIndex];
 
     attacker.isTapped = true;
     attacker.attackedThisTurn = true;
     this.hasAttackedThisTurn = true;
     this.resolveAttackTriggers(attacker);
-
-    if (blockerIndex !== undefined) {
-      const blocker = this.opponent.battleZone[blockerIndex];
-      blocker.isTapped = true;
-      this.battle(attacker, blocker);
-      this.resolveBlockedTriggers(attacker, this.opponent);
+    if (this.attackDecisionWindowActive) {
+      this.attackContinuation = { kind: 'PlayerAttack', attacker, blocker };
       return;
     }
-
-    const defender = this.opponent;
-    if (defender.shieldCount === 0) {
-      this.winner = active;
-      return;
-    }
-
-    this.breakShields(defender, this.breakerCount(attacker));
-    this.resolveUnblockedTriggers(attacker);
+    this.resolvePlayerAttackAgainst(attacker, blocker);
   }
 
   attackCreature(attackerIndex: number, targetIndex: number): void {
@@ -411,7 +504,35 @@ export class DuelGame {
     attacker.attackedThisTurn = true;
     this.hasAttackedThisTurn = true;
     this.resolveAttackTriggers(attacker);
+    if (this.attackDecisionWindowActive) {
+      this.attackContinuation = { kind: 'CreatureAttack', attacker, target };
+      return;
+    }
     this.battle(attacker, target);
+  }
+
+  private resolvePlayerAttackAgainst(attacker: CardInstance, blocker?: CardInstance): void {
+    const active = attacker.owner;
+    if (active === null) {
+      throw new Error('An attacking creature must have an owner.');
+    }
+    const defender = this.opponentOf(active);
+    if (blocker !== undefined) {
+      const blockerIndex = defender.battleZone.indexOf(blocker);
+      this.requireReadyBlocker(defender, blockerIndex, attacker);
+      blocker.isTapped = true;
+      this.battle(attacker, blocker);
+      this.resolveBlockedTriggers(attacker, defender);
+      return;
+    }
+
+    if (defender.shieldCount === 0) {
+      this.winner = active;
+      return;
+    }
+
+    this.breakShields(defender, this.breakerCount(attacker));
+    this.resolveUnblockedTriggers(attacker);
   }
 
   playShieldTrigger(handIndex: number, target?: CreatureTarget): CardInstance {
@@ -710,6 +831,57 @@ export class DuelGame {
     }
   }
 
+  private requireAttackDecision(kind: AttackDecisionKind) {
+    const decision = this.attackDecision;
+    if (decision === null || decision.kind !== kind) {
+      throw new RuleViolationError(`The pending attack choice is not '${kind}'.`);
+    }
+    return decision;
+  }
+
+  private ensureAttackDecisionActive(): void {
+    if (!this.attackDecisionWindowActive) {
+      throw new RuleViolationError('There is no pending attack choice.');
+    }
+  }
+
+  private openAttackDecision(
+    kind: AttackDecisionKind,
+    source: CardInstance,
+    value = 0,
+  ): void {
+    const owner = source.owner;
+    if (owner === null) {
+      return;
+    }
+    let targets: CardInstance[] = [];
+    if (kind === 'DestroyCreature') {
+      targets = [...this.player1.battleZone, ...this.player2.battleZone];
+    } else if (kind === 'DestroyPowerAtMost') {
+      targets = this.opponentOf(owner).battleZone
+        .filter((creature) => this.currentPower(creature) <= value);
+    }
+    this.attackDecision = { kind, source, value, targets };
+  }
+
+  private closeAttackDecisionWindow(): void {
+    this.attackDecision = null;
+    this.resumePausedAttack();
+  }
+
+  private resumePausedAttack(): void {
+    const continuation = this.attackContinuation;
+    this.attackContinuation = null;
+    if (continuation === null) {
+      return;
+    }
+    if (continuation.kind === 'PlayerAttack') {
+      this.resolvePlayerAttackAgainst(continuation.attacker, continuation.blocker);
+    } else if (continuation.target.zone === 'BattleZone') {
+      this.battle(continuation.attacker, continuation.target);
+    }
+  }
+
   private breakShields(defender: Player, count: number): void {
     const broken = defender.shields.splice(0, count);
     for (const shield of broken) {
@@ -755,6 +927,8 @@ export class DuelGame {
         for (const creature of owner.battleZone) {
           creature.isTapped = false;
         }
+      } else if (effect.id === 'OnPlay_LookAtHand' || effect.id === 'OnPlay_LookAtShields') {
+        // Informational effects do not change game state.
       } else if (effect.id === 'OnPlay_OpponentSacrifice') {
         this.opponentSacrificesCreature(this.opponentOf(owner));
       } else if (effect.id === 'OnPlay_DiscardOpponentRandom') {
@@ -834,6 +1008,19 @@ export class DuelGame {
         this.discardEntireHand(this.opponentOf(owner));
       } else if (effect.id === 'AttackTrigger_TapCreature') {
         this.tapOpponentCreatureByCivilization(owner, effect.data);
+      } else if (effect.id === 'AttackTrigger_MayLookAtShields'
+        && !this.attackDecisionWindowActive
+        && this.opponentOf(owner).shieldCount > 0) {
+        this.openAttackDecision('LookAtShields', attacker, Math.max(1, effect.value));
+      } else if (effect.id === 'AttackTrigger_MaySearchToHand'
+        && !this.attackDecisionWindowActive) {
+        this.openAttackDecision('SearchToHand', attacker);
+      } else if (effect.id === 'AttackTrigger_MayDestroyPowerAtMost'
+        && !this.attackDecisionWindowActive
+        && this.opponentOf(owner).battleZone.some(
+          (creature) => this.currentPower(creature) <= effect.value,
+        )) {
+        this.openAttackDecision('DestroyPowerAtMost', attacker, effect.value);
       }
     }
   }
@@ -850,6 +1037,10 @@ export class DuelGame {
             creature.isTapped = false;
           }
         }
+      } else if (effect.id === 'AttackTrigger_UnblockedMayDestroy'
+        && !this.attackDecisionWindowActive
+        && this.player1.battleZone.length + this.player2.battleZone.length > 0) {
+        this.openAttackDecision('DestroyCreature', attacker);
       }
     }
   }
@@ -1104,6 +1295,22 @@ export class DuelGame {
     this.shuffleDeck(player);
   }
 
+  private searchStrongestToHand(player: Player): void {
+    let bestIndex = -1;
+    for (let index = 0; index < player.deck.length; index += 1) {
+      if (bestIndex < 0 || player.deck[index].power > player.deck[bestIndex].power) {
+        bestIndex = index;
+      }
+    }
+    if (bestIndex >= 0) {
+      const [card] = player.deck.splice(bestIndex, 1);
+      const instance = new CardInstance(card, player);
+      instance.zone = 'Hand';
+      player.hand.push(instance);
+    }
+    this.shuffleDeck(player);
+  }
+
   private opponentSacrificesCreature(player: Player): void {
     const victim = player.battleZone.reduce<CardInstance | null>((weakest, candidate) =>
       weakest === null || this.currentPower(candidate) < this.currentPower(weakest)
@@ -1289,6 +1496,9 @@ export class DuelGame {
   }
 
   private ensureTurnPhase(required: GamePhase): void {
+    if (this.attackDecisionWindowActive) {
+      throw new RuleViolationError('Resolve or decline the pending attack choice before taking another action.');
+    }
     if (this.phase !== required) {
       throw new RuleViolationError(
         `This action is only allowed during ${required}. Current phase: ${this.phase}.`,
