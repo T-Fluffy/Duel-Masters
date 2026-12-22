@@ -47,6 +47,7 @@ const supportedEffectIds = new Set([
   'Spell_Draw',
   'Spell_DiscardRandom',
   'Spell_OpponentSacrifice',
+  'Spell_ReturnUpToToHand',
   'Spell_ReturnToHand',
   'Spell_ReturnFromGraveyard',
   'Spell_SearchToHand',
@@ -789,6 +790,14 @@ export class DuelGame {
         this.searchDeckTo(actor, effect.data, true);
       } else if (effect.id === 'Spell_ReturnFromGraveyard') {
         this.moveGraveToHand(actor, Math.max(1, effect.value), effect.data);
+      } else if (effect.id === 'Spell_ReturnUpToToHand') {
+        const targetCount = Math.max(1, effect.value);
+        for (let index = 0; index < targetCount && targetCursor < targets.length; index += 1) {
+          const target = this.resolveCreatureTarget(effect, actor, targets[targetCursor++]);
+          if (target !== null) {
+            this.returnToHand(target);
+          }
+        }
       } else if (this.isTargetedEffect(effect) && targetCursor < targets.length) {
         const targetCreature = this.resolveCreatureTarget(effect, actor, targets[targetCursor++]);
         if (targetCreature !== null) {
@@ -838,6 +847,15 @@ export class DuelGame {
   ): void {
     const targetEffects = card.effects.filter((effect) => this.isTargetedEffect(effect));
     if (targetEffects.length === 0 || targets.length === 0) {
+      return;
+    }
+    if (targetEffects.length === 1 && targetEffects[0].id === 'Spell_ReturnUpToToHand') {
+      if (targets.length > Math.max(1, targetEffects[0].value)) {
+        throw new RuleViolationError(`'${card.name}' accepts at most ${Math.max(1, targetEffects[0].value)} targets.`);
+      }
+      for (const target of targets) {
+        this.resolveCreatureTarget(targetEffects[0], actor, target);
+      }
       return;
     }
     if (targetEffects.length !== 1 || targets.length !== 1) {

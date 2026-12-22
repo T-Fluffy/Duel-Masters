@@ -269,3 +269,59 @@ test('discard spell moves the requested random opponent cards to the graveyard',
   assert.equal(player2.graveyard.length, 2);
   assert.ok(player2.graveyard.every((instance) => instance.zone === 'Graveyard'));
 });
+
+test('up-to return spell can return creatures from both battle zones', () => {
+  const { game, player1, player2 } = mainGame();
+  addMana(player1, 2);
+  const spell = addToHand(player1, card('Tidal Wave', {
+    cardType: 'Spell',
+    manaCost: 2,
+    effects: [{
+      id: 'Spell_ReturnUpToToHand',
+      target: 'AnyCreature',
+      value: 2,
+      data: '',
+    }],
+  }));
+  const ownCreature = addCreature(player1, card('Own Creature'));
+  const opposingCreature = addCreature(player2, card('Opposing Creature'));
+
+  game.castSpell(player1.hand.indexOf(spell), [
+    { owner: player2, index: 0 },
+    { owner: player1, index: 0 },
+  ]);
+
+  assert.equal(ownCreature.zone, 'Hand');
+  assert.equal(opposingCreature.zone, 'Hand');
+  assert.equal(player1.hand.includes(ownCreature), true);
+  assert.equal(player2.hand.includes(opposingCreature), true);
+  assert.equal(spell.zone, 'Graveyard');
+});
+
+test('up-to return spell rejects too many targets before paying', () => {
+  const { game, player1, player2 } = mainGame();
+  addMana(player1, 1);
+  const spell = addToHand(player1, card('Tidal Wave', {
+    cardType: 'Spell',
+    effects: [{
+      id: 'Spell_ReturnUpToToHand',
+      target: 'AnyCreature',
+      value: 1,
+      data: '',
+    }],
+  }));
+  const first = addCreature(player2, card('First Creature'));
+  const second = addCreature(player2, card('Second Creature'));
+
+  assert.throws(
+    () => game.castSpell(player1.hand.indexOf(spell), [
+      { owner: player2, index: 0 },
+      { owner: player2, index: 1 },
+    ]),
+    /accepts at most 1 targets/,
+  );
+  assert.equal(player1.untappedMana.length, 1);
+  assert.equal(first.zone, 'BattleZone');
+  assert.equal(second.zone, 'BattleZone');
+  assert.equal(spell.zone, 'Hand');
+});
