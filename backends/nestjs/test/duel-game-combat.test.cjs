@@ -348,6 +348,81 @@ test('attack trigger can discard the opponent entire hand', () => {
   assert.equal(player2.graveyard.length, 5);
 });
 
+test('attack trigger taps the weakest opponent creature of a matching civilization', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Civilization Tapper', {
+    power: 8000,
+    effects: [{
+      id: 'AttackTrigger_TapCreature',
+      target: 'None',
+      value: 0,
+      data: 'fire or nature',
+    }],
+  }));
+  const fire = putCreature(player2, card('Fire Creature', {
+    power: 1000,
+    civilization: 'Fire',
+  }));
+  const nature = putCreature(player2, card('Nature Creature', {
+    power: 7000,
+    civilization: 'Nature',
+  }), { tapped: true });
+
+  game.attackCreature(0, 1);
+
+  assert.equal(fire.isTapped, true);
+  assert.equal(nature.zone, 'Graveyard');
+  assert.equal(attacker.zone, 'BattleZone');
+});
+
+test('unblocked attack untaps the attackers other creatures', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Untapper', {
+    effects: [{
+      id: 'AttackTrigger_UntapAllOwnExceptSelf',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }));
+  const helper = putCreature(player1, card('Tapped Helper'), { tapped: true });
+  const enemy = putCreature(player2, card('Tapped Enemy'), { tapped: true });
+  player2.shields.push(card('Shield'));
+
+  game.attackPlayer(0);
+
+  assert.equal(attacker.isTapped, true);
+  assert.equal(helper.isTapped, false);
+  assert.equal(enemy.isTapped, true);
+  assert.equal(player2.shieldCount, 0);
+});
+
+test('blocked attack trigger breaks one shield after the blocker battle', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Shield Breaker', {
+    power: 5000,
+    effects: [{
+      id: 'BlockedTrigger_BreakOneShield',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }));
+  const blocker = putCreature(player2, card('Blocker', {
+    power: 3000,
+    keywords: ['Blocker'],
+  }));
+  const shield = card('Blocked Attack Shield');
+  player2.shields.push(shield);
+
+  game.attackPlayer(0, 0);
+
+  assert.equal(attacker.zone, 'BattleZone');
+  assert.equal(blocker.zone, 'Graveyard');
+  assert.equal(player2.shieldCount, 0);
+  assert.equal(player2.hand.at(-1).card, shield);
+});
+
 test('attacks-each-turn creatures must attack when a legal attack exists', () => {
   const { game, player1, player2 } = mainGame();
   putCreature(player1, card('MustAttack', {

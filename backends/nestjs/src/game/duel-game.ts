@@ -22,6 +22,9 @@ const supportedEffectIds = new Set([
   'AttackTrigger_Draw',
   'AttackTrigger_OpponentDiscardsHand',
   'AttackTrigger_ReturnFromGraveyard',
+  'AttackTrigger_TapCreature',
+  'AttackTrigger_UntapAllOwnExceptSelf',
+  'BlockedTrigger_BreakOneShield',
   'Breaker_PerOtherRace',
   'OnPlay_ChargeMana',
   'OnPlay_DiscardOpponentRandom',
@@ -365,6 +368,7 @@ export class DuelGame {
       const blocker = this.opponent.battleZone[blockerIndex];
       blocker.isTapped = true;
       this.battle(attacker, blocker);
+      this.resolveBlockedTriggers(attacker, this.opponent);
       return;
     }
 
@@ -375,6 +379,7 @@ export class DuelGame {
     }
 
     this.breakShields(defender, this.breakerCount(attacker));
+    this.resolveUnblockedTriggers(attacker);
   }
 
   attackCreature(attackerIndex: number, targetIndex: number): void {
@@ -827,7 +832,51 @@ export class DuelGame {
         this.discardRandom(this.opponentOf(owner), Math.max(1, effect.value));
       } else if (effect.id === 'AttackTrigger_OpponentDiscardsHand') {
         this.discardEntireHand(this.opponentOf(owner));
+      } else if (effect.id === 'AttackTrigger_TapCreature') {
+        this.tapOpponentCreatureByCivilization(owner, effect.data);
       }
+    }
+  }
+
+  private resolveUnblockedTriggers(attacker: CardInstance): void {
+    const owner = attacker.owner;
+    if (owner === null) {
+      return;
+    }
+    for (const effect of attacker.card.effects) {
+      if (effect.id === 'AttackTrigger_UntapAllOwnExceptSelf') {
+        for (const creature of owner.battleZone) {
+          if (creature !== attacker) {
+            creature.isTapped = false;
+          }
+        }
+      }
+    }
+  }
+
+  private resolveBlockedTriggers(attacker: CardInstance, defender: Player): void {
+    if (attacker.card.effects.some((effect) => effect.id === 'BlockedTrigger_BreakOneShield')
+      && defender.shieldCount > 0) {
+      this.breakShields(defender, 1);
+    }
+  }
+
+  private tapOpponentCreatureByCivilization(owner: Player, filter: string): void {
+    const opponent = this.opponentOf(owner);
+    const civilizations = filter.split(/,|\s+or\s+/i)
+      .map((value) => value.trim().toLowerCase())
+      .filter((value) => value.length > 0);
+    const target = opponent.battleZone
+      .filter((creature) =>
+        civilizations.length === 0
+        || civilizations.includes(creature.card.civilization.toLowerCase()))
+      .reduce<CardInstance | null>((weakest, candidate) =>
+        weakest === null || this.currentPower(candidate) < this.currentPower(weakest)
+          ? candidate
+          : weakest,
+      null);
+    if (target !== null) {
+      target.isTapped = true;
     }
   }
 

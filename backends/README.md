@@ -42,11 +42,12 @@ turn flow, mana, summoning, spells, direct attacks, blockers, battles, basic
 shield triggers, targeted creature effects, deck search, selected graveyard
 and mana-zone movement, selected attack triggers, random hand discard, opponent
 sacrifice, multi-target return spells, draw/charge effects, selected
-destruction triggers, race-based shield breaking, Turbo Speed Attacker aura,
-supported cost modifiers, continuous and attack-time power modifiers, Power
-Attacker, and destruction replacements. Cards with other unported effects are
-rejected. Full card-effect parity, AI, Socket.IO, and Godot transport selection
-remain outstanding. Spring Boot remains a scaffold.
+destruction triggers, attack-tap and blocked/unblocked triggers, race-based
+shield breaking, Turbo Speed Attacker aura, supported cost modifiers,
+continuous and attack-time power modifiers, Power Attacker, and destruction
+replacements. Cards with other unported effects are rejected. Full card-effect
+parity, AI, Socket.IO, and Godot transport selection remain outstanding. Spring
+Boot remains a scaffold.
 
 ## Planned NestJS port
 
