@@ -3,10 +3,13 @@
 ## Current topology
 
 - REST is stateless: any replica can serve any request.
-- SignalR matches are **sticky by construction**: each `MatchRoom` (the
-  authoritative `DuelGame`) lives in the memory of the instance that created
-  it. A client must keep talking to that same instance for the whole match
-  (reconnects re-resolve through it).
+- Each active SignalR `MatchRoom` (and its authoritative `DuelGame`) is held in
+  the memory of one server instance. Clients should remain on that instance for
+  the match lifetime; the Redis backplane does not share room state.
+- The latest room snapshot is also persisted to PostgreSQL before its state is
+  broadcast. After a process restart, an authenticated seat can lazily restore
+  an in-progress match by calling `RejoinMatch`. This is recovery from the last
+  committed snapshot, not shared live state or cross-instance coordination.
 
 ## Redis backplane (opt-in)
 
@@ -35,13 +38,22 @@ match's traffic to one instance for the match lifetime:
 - Do NOT round-robin hub traffic per request: game mutations run under the
   room's in-process gate, and a second instance has no copy of the room.
 
-## What is still single-instance (Batch 2 follow-ups)
+## Remaining scale-out limitations
 
-- Live `MatchRoom` state: a restart voids in-progress matches. Planned fix is
-  per-turn snapshots + resume (see ranking/ELO notes: voided ranked games
-  currently record nothing, which is safe but unsatisfying).
-- The `DuelResultsRecordedForRound` guard likewise lives in memory; snapshot
-  persistence must carry it to keep exactly-once across restarts.
+- Each instance still has its own in-memory room registry and per-room action
+  gate. Sticky routing is required. Redis only fans out SignalR messages; it
+  does not prevent two instances from independently restoring the same room.
+- Snapshot recovery is lazy on authenticated rejoin. A rejoining player gets
+  the most recently committed game/room snapshot; actions after that snapshot
+  are not considered committed. If snapshot persistence fails, the room rolls
+  back to its last durable state and stops accepting actions.
+- Round finalization is protected by a conditional database claim and a
+  transaction covering results, profile counters, rating changes, and round
+  completion. The room's `DuelResultsRecordedForRound` flag is included in
+  snapshots as a fast path; the database claim remains authoritative.
+
+Future multi-instance failover needs shared room ownership/locking or a
+distributed match-state store in addition to the Redis SignalR backplane.
 
 ## Observability (logs → traces/metrics)
 

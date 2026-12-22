@@ -35,6 +35,7 @@ game, built with:
 | 6 | Shaders, VFX, sound polish | ✅ Done |
 | 7 | Online identity: player profiles (nickname, avatar, bio, DOB), ELO ranking + leaderboard scenes, persistent match registry, surrender | ✅ Done |
 | 8 | Backend hardening & scale foundations: EF migrations, hub seat binding + SignalR JWT, auth rate limiting, API integration tests, opt-in Redis backplane | ✅ Done |
+| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | Planned |
 
 ## Implemented features
 
@@ -56,8 +57,8 @@ game, built with:
   shows real player names and the winner. Hosts and joiners can each bring one of
   their **saved decks** from the deck builder (or fall back to a random deck),
   and the live board supports evolution, blocking and shield triggers exactly like
-  the hotseat arena. The PvP board uses the same top-to-bottom table layout and
-  adapts card sizes to the available window space.
+  the hotseat arena. The PvP board uses the Arena composition and card presentation,
+  including artwork-only card faces and compact face-down opponent-hand cards.
 - **100% tap-ability coverage** — the last two modelled tap abilities, shield-look
   (Adomis) and deck scry/reorder (Garatyano), work in the engine, AI, hotseat and
   online matches; `Tap_NotModelled` no longer appears in the shipped catalog.
@@ -79,7 +80,9 @@ game, built with:
 - **Backend hardening** — EF Core migrations (no more `EnsureCreated`), JWT
   authentication on the SignalR hub with seat-to-user binding, per-IP rate
   limiting on auth endpoints, and an opt-in Redis backplane for multi-instance
-  SignalR fan-out (see `docs/backend-migrations.md`, `docs/backend-scaleout.md`).
+  SignalR fan-out. Match snapshots are persisted before state broadcasts and can
+  be restored when an authenticated player rejoins after a server restart (see
+  `docs/backend-migrations.md`, `docs/backend-scaleout.md`).
 
 Game rules and architecture are specified in the design documents bundled in the
 repo root (`Duel_Masters_TCG_Engine_GDD.md`, `Duel_Masters_Strategy_and_Codebase.md`).
@@ -138,13 +141,13 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs four checks on every push
 to `main` and on pull requests:
 
 - **domain-tests** — sequential Release builds of the Godot client, the backend
-  server, and the E2E harness, then the full xUnit domain suite (300 tests:
+  server, and the E2E harness, then the full xUnit domain suite (306 tests:
   rules engine + ELO math + surrender semantics).
 - **mapping-drift** — re-runs `tools/map/01_build_mapping.py` + `02_splice.py`
   and fails if the committed `mapping.json` / `cards.json` carried a stale
   generation (run those two scripts locally and commit the output).
 - **api-tests** — boots a throwaway Postgres service and runs the API
-  integration suite (`tests/DuelMasters.Server.Tests`, 15 facts over
+  integration suite (`tests/DuelMasters.Server.Tests`, 19 tests over
   per-class hermetic databases): auth contract incl. nickname/email uniqueness,
   profile CRUD + privacy shape, stats, ranking endpoints, rate-limit behavior,
   and concurrent uniqueness conflicts.
@@ -200,12 +203,18 @@ duel_masters/
 
 ## Networking
 
-The Godot client uses the ASP.NET Core backend's REST API and SignalR hub
-(`http://127.0.0.1:8080/duel`) for online matches. The server owns match rules
+The Godot client currently uses the ASP.NET Core backend's REST API and SignalR
+hub (`http://127.0.0.1:8080/duel`) for online matches. The server owns match rules
 and sends viewer-relative game snapshots, keeping the opponent's hidden cards
-redacted. Shared networking DTOs live in `src/rules/Networking/`; alternate
-NestJS and Spring Boot backends are scaffolds, not currently interchangeable
-implementations.
+redacted. Shared networking DTOs live in `src/rules/Networking/`.
+
+The NestJS directory is still a Docker scaffold, not a playable backend. The
+planned port will implement the REST API and authoritative match behavior in
+TypeScript, use Socket.IO, and add a selectable Godot transport while retaining
+the .NET/SignalR option. It will use a separate PostgreSQL database populated
+from the current .NET data. The .NET backend remains the working default until
+the NestJS implementation passes parity and end-to-end testing. Spring Boot
+remains a scaffold.
 
 ## Architecture docs
 
