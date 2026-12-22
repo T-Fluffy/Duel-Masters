@@ -35,7 +35,7 @@ game, built with:
 | 6 | Shaders, VFX, sound polish | ✅ Done |
 | 7 | Online identity: player profiles (nickname, avatar, bio, DOB), ELO ranking + leaderboard scenes, persistent match registry, surrender | ✅ Done |
 | 8 | Backend hardening & scale foundations: EF migrations, hub seat binding + SignalR JWT, auth rate limiting, API integration tests, opt-in Redis backplane | ✅ Done |
-| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | Planned |
+| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | In progress (REST foundation) |
 
 ## Implemented features
 
@@ -208,13 +208,18 @@ hub (`http://127.0.0.1:8080/duel`) for online matches. The server owns match rul
 and sends viewer-relative game snapshots, keeping the opponent's hidden cards
 redacted. Shared networking DTOs live in `src/rules/Networking/`.
 
-The NestJS directory is still a Docker scaffold, not a playable backend. The
-planned port will implement the REST API and authoritative match behavior in
-TypeScript, use Socket.IO, and add a selectable Godot transport while retaining
-the .NET/SignalR option. It will use a separate PostgreSQL database populated
-from the current .NET data. The .NET backend remains the working default until
-the NestJS implementation passes parity and end-to-end testing. Spring Boot
-remains a scaffold.
+The NestJS backend now has a PostgreSQL schema/migration foundation, JWT
+authentication, and REST endpoints for cards, decks, profiles, and rankings.
+Its catalog preserves structured card effects and evolution/tap-ability rules
+for the planned TypeScript engine. Its isolated database can be populated from
+.NET by the explicit import script.
+The TypeScript engine now has core turn flow, drawing, mana charging, basic
+summoning, no-effect spells, direct attacks, blockers, battles, and basic shield
+triggers. Cards with unported effects are rejected rather than silently resolved
+incorrectly. NestJS is not yet a playable match backend: card-effect parity, AI,
+Socket.IO match lifecycle, and selectable Godot transport remain in progress.
+The .NET backend remains the working default until NestJS passes parity and
+end-to-end testing. Spring Boot remains a scaffold.
 
 ## Architecture docs
 

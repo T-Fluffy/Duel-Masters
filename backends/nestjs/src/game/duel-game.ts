@@ -1,0 +1,611 @@
+import { Card, CardInstance, GamePhase, Player } from './model';
+import { RuleViolationError } from './rule-violation';
+
+export class DuelGame {
+  private activeIndex = 0;
+  private manaChargedThisTurn = false;
+  private hasAttackedThisTurn = false;
+  private castSpellThisTurn = false;
+  private winner: Player | null = null;
+  private shieldTriggerOwner: Player | null = null;
+  private readonly pendingShieldTriggers: CardInstance[] = [];
+  private phase: GamePhase = 'Untap';
+  private turnNumber = 1;
+
+  constructor(
+    readonly player1: Player,
+    readonly player2: Player,
+    private readonly random: () => number = Math.random,
+  ) {
+    if (player1 === player2) {
+      throw new Error('A duel requires two different players.');
+    }
+  }
+
+  get activePlayer(): Player {
+    return this.activeIndex === 0 ? this.player1 : this.player2;
+  }
+
+  get opponent(): Player {
+    return this.activeIndex === 0 ? this.player2 : this.player1;
+  }
+
+  get currentPhase(): GamePhase {
+    return this.phase;
+  }
+
+  get currentTurnNumber(): number {
+    return this.turnNumber;
+  }
+
+  get isGameOver(): boolean {
+    return this.winner !== null;
+  }
+
+  get winningPlayer(): Player | null {
+    return this.winner;
+  }
+
+  get hasChargedManaThisTurn(): boolean {
+    return this.manaChargedThisTurn;
+  }
+
+  get hasCreatureAttackedThisTurn(): boolean {
+    return this.hasAttackedThisTurn;
+  }
+
+  get hasCastSpellThisTurn(): boolean {
+    return this.castSpellThisTurn;
+  }
+
+  get shieldTriggerWindowActive(): boolean {
+    return this.pendingShieldTriggers.length > 0;
+  }
+
+  get pendingTriggerHandIndices(): number[] {
+    if (this.shieldTriggerOwner === null) {
+      return [];
+    }
+    return this.pendingShieldTriggers
+      .map((trigger) => this.shieldTriggerOwner!.hand.indexOf(trigger))
+      .filter((index) => index >= 0);
+  }
+
+  startGame(shuffle = true): void {
+    for (const player of [this.player1, this.player2]) {
+      if (player.deck.length < 10) {
+        throw new RuleViolationError(
+          `'${player.name}' needs at least 10 cards to start (5 shields + 5 opening hand), but only has ${player.deck.length}.`,
+        );
+      }
+
+      if (shuffle) {
+        this.shuffleDeck(player);
+      }
+
+      for (let index = 0; index < 5; index += 1) {
+        player.shields.push(player.deck.shift()!);
+      }
+      this.drawToHand(player, 5);
+    }
+
+    this.activeIndex = 0;
+    this.turnNumber = 1;
+    this.phase = 'Untap';
+    this.winner = null;
+  }
+
+  startTurn(): void {
+    this.ensureGameIsRunning();
+    const active = this.activePlayer;
+
+    for (const mana of active.manaZone) {
+      mana.isTapped = false;
+    }
+    for (const creature of active.battleZone) {
+      creature.isTapped = false;
+      creature.isSummoningSick = false;
+      creature.tempPower = 0;
+      creature.attackedThisTurn = false;
+    }
+
+    this.manaChargedThisTurn = false;
+    this.hasAttackedThisTurn = false;
+    this.castSpellThisTurn = false;
+    this.phase = 'Draw';
+  }
+
+  draw(amount = 1): void {
+    this.ensureTurnPhase('Draw');
+    this.drawToHand(this.activePlayer, amount);
+    this.checkDeckOut(this.activePlayer);
+    this.phase = 'Main';
+  }
+
+  endMainPhase(): void {
+    this.ensureTurnPhase('Main');
+    const mustAttack = this.mustAttackList();
+    if (mustAttack.length > 0) {
+      throw new RuleViolationError(
+        `'${mustAttack.map((creature) => creature.card.name).join(', ')}' must attack before you can end the turn (attacks each turn if able).`,
+      );
+    }
+    this.phase = 'End';
+  }
+
+  endTurn(): void {
+    this.ensureTurnPhase('End');
+
+    for (const player of [this.player1, this.player2]) {
+      if (player.battleZone.length === 1 && player.battleZone[0].card.hasKeyword('Survivor')) {
+        this.destroyCreature(player.battleZone[0]);
+      }
+      for (const creature of player.battleZone) {
+        creature.clearEndOfTurnKeywords();
+        creature.tempPower = 0;
+        creature.tempAttackPower = 0;
+      }
+    }
+
+    this.activeIndex = 1 - this.activeIndex;
+    this.turnNumber += 1;
+    this.phase = 'Untap';
+  }
+
+  surrender(player: Player): void {
+    if (this.isGameOver) {
+      return;
+    }
+    if (player === this.player1) {
+      this.winner = this.player2;
+    } else if (player === this.player2) {
+      this.winner = this.player1;
+    }
+  }
+
+  canAfford(player: Player, card: Card): boolean {
+    return player.untappedMana.length >= this.cardManaCost(card);
+  }
+
+  canPlay(player: Player, card: Card): boolean {
+    return this.canAfford(player, card)
+      && player.untappedMana.some((mana) => mana.card.civilization === card.civilization);
+  }
+
+  canSummon(player: Player, card: Card): boolean {
+    if (!card.isCreature || card.isEvolution || !this.canPlay(player, card)) {
+      return false;
+    }
+    return !card.hasKeyword('SummonRequiresSpellCast') || this.castSpellThisTurn;
+  }
+
+  playManaToManaZone(handIndex: number): void {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.manaChargedThisTurn) {
+      throw new RuleViolationError('You may only charge one mana card per turn.');
+    }
+    this.requireHandCard(this.activePlayer, handIndex);
+    const instance = this.activePlayer.hand.splice(handIndex, 1)[0];
+    instance.zone = 'ManaZone';
+    this.activePlayer.manaZone.push(instance);
+    this.manaChargedThisTurn = true;
+  }
+
+  summonCreature(handIndex: number): CardInstance {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot summon a creature after a creature has attacked.');
+    }
+    this.requireHandCard(this.activePlayer, handIndex);
+    const instance = this.activePlayer.hand[handIndex];
+    const card = instance.card;
+
+    if (!card.isCreature) {
+      throw new RuleViolationError(`'${card.name}' is not a creature.`);
+    }
+    if (card.isEvolution) {
+      throw new RuleViolationError(
+        `'${card.name}' is an Evolution creature and must be evolved onto a ${card.evolutionOf} creature.`,
+      );
+    }
+    if (card.hasKeyword('SummonRequiresSpellCast') && !this.castSpellThisTurn) {
+      throw new RuleViolationError(`You can summon '${card.name}' only if you have cast a spell this turn.`);
+    }
+    this.rejectUnimplementedEffects(card);
+
+    this.payManaFor(this.activePlayer, card);
+    this.activePlayer.hand.splice(handIndex, 1);
+    instance.zone = 'BattleZone';
+    instance.isSummoningSick = !card.hasKeyword('SpeedAttacker');
+    this.activePlayer.battleZone.push(instance);
+    return instance;
+  }
+
+  castSpell(handIndex: number): CardInstance {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot cast a spell after a creature has attacked.');
+    }
+    this.requireHandCard(this.activePlayer, handIndex);
+    const instance = this.activePlayer.hand[handIndex];
+    if (instance.card.cardType !== 'Spell') {
+      throw new RuleViolationError(`'${instance.card.name}' is not a spell.`);
+    }
+    this.rejectUnimplementedEffects(instance.card);
+
+    this.payManaFor(this.activePlayer, instance.card);
+    this.activePlayer.hand.splice(handIndex, 1);
+    if (instance.card.hasKeyword('Charger')) {
+      instance.zone = 'ManaZone';
+      this.activePlayer.manaZone.push(instance);
+    } else {
+      instance.zone = 'Graveyard';
+      this.activePlayer.graveyard.push(instance);
+    }
+    this.castSpellThisTurn = true;
+    return instance;
+  }
+
+  validatePlayerAttack(attackerIndex: number): void {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    const attacker = this.requireReadyAttacker(this.activePlayer, attackerIndex);
+    this.requireCanAttackPlayers(attacker);
+    this.ensureBattleEffectsSupported();
+  }
+
+  readyBlockerIndices(attackerIndex: number): number[] {
+    this.validatePlayerAttack(attackerIndex);
+    const attacker = this.activePlayer.battleZone[attackerIndex];
+    if (!this.canBeBlocked(attacker)) {
+      return [];
+    }
+    return this.opponent.battleZone
+      .map((blocker, index) => ({ blocker, index }))
+      .filter(({ blocker }) =>
+        blocker.card.isCreature
+        && blocker.card.hasKeyword('Blocker')
+        && !blocker.isTapped)
+      .map(({ index }) => index);
+  }
+
+  attackPlayer(attackerIndex: number, blockerIndex?: number): void {
+    this.validatePlayerAttack(attackerIndex);
+    const active = this.activePlayer;
+    const attacker = active.battleZone[attackerIndex];
+
+    if (blockerIndex !== undefined) {
+      this.requireReadyBlocker(this.opponent, blockerIndex, attacker);
+    }
+
+    attacker.isTapped = true;
+    attacker.attackedThisTurn = true;
+    this.hasAttackedThisTurn = true;
+
+    if (blockerIndex !== undefined) {
+      const blocker = this.opponent.battleZone[blockerIndex];
+      blocker.isTapped = true;
+      this.battle(attacker, blocker);
+      return;
+    }
+
+    const defender = this.opponent;
+    if (defender.shieldCount === 0) {
+      this.winner = active;
+      return;
+    }
+
+    const breakerCount = attacker.hasKeywordNow('TripleBreaker')
+      ? 3
+      : attacker.hasKeywordNow('DoubleBreaker') ? 2 : 1;
+    this.breakShields(defender, breakerCount);
+  }
+
+  attackCreature(attackerIndex: number, targetIndex: number): void {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    const active = this.activePlayer;
+    const defender = this.opponent;
+    const attacker = this.requireReadyAttacker(active, attackerIndex);
+    this.ensureBattleEffectsSupported();
+
+    if (attacker.hasKeywordNow('CannotAttackCreatures')) {
+      throw new RuleViolationError(`'${attacker.card.name}' can't attack creatures.`);
+    }
+    if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= defender.battleZone.length) {
+      throw new RuleViolationError("The target index is out of range of the defender's battle zone.");
+    }
+    const target = defender.battleZone[targetIndex];
+    if (!target.card.isCreature) {
+      throw new RuleViolationError(`'${target.card.name}' is not a creature.`);
+    }
+    if (target.hasKeywordNow('CannotBeAttacked')) {
+      throw new RuleViolationError(`'${target.card.name}' cannot be attacked.`);
+    }
+    if (!target.isTapped && !attacker.hasKeywordNow('CanAttackUntappedCreatures')) {
+      throw new RuleViolationError(`'${target.card.name}' is not tapped and cannot be attacked.`);
+    }
+
+    attacker.isTapped = true;
+    attacker.attackedThisTurn = true;
+    this.hasAttackedThisTurn = true;
+    this.battle(attacker, target);
+  }
+
+  playShieldTrigger(handIndex: number): CardInstance {
+    const owner = this.shieldTriggerOwner;
+    if (owner === null || !this.shieldTriggerWindowActive) {
+      throw new RuleViolationError('There are no Shield Trigger cards waiting to be played.');
+    }
+    this.requireHandCard(owner, handIndex);
+    const instance = owner.hand[handIndex];
+    if (!this.pendingShieldTriggers.includes(instance)) {
+      throw new RuleViolationError('Only a broken Shield Trigger card may be played for free.');
+    }
+    if (instance.card.isEvolution) {
+      throw new RuleViolationError(
+        `'${instance.card.name}' is an Evolution creature and cannot be summoned from a shield trigger.`,
+      );
+    }
+    this.rejectUnimplementedEffects(instance.card);
+
+    this.pendingShieldTriggers.splice(this.pendingShieldTriggers.indexOf(instance), 1);
+    if (this.pendingShieldTriggers.length === 0) {
+      this.shieldTriggerOwner = null;
+    }
+    owner.hand.splice(handIndex, 1);
+    if (instance.card.isCreature) {
+      instance.zone = 'BattleZone';
+      instance.isTapped = false;
+      instance.isSummoningSick = !instance.card.hasKeyword('SpeedAttacker');
+      owner.battleZone.push(instance);
+    } else if (instance.card.hasKeyword('Charger')) {
+      instance.zone = 'ManaZone';
+      owner.manaZone.push(instance);
+    } else {
+      instance.zone = 'Graveyard';
+      owner.graveyard.push(instance);
+    }
+    return instance;
+  }
+
+  declineShieldTriggers(): void {
+    this.pendingShieldTriggers.length = 0;
+    this.shieldTriggerOwner = null;
+  }
+
+  private cardManaCost(card: Card): number {
+    return Math.max(1, card.manaCost);
+  }
+
+  private payManaFor(player: Player, card: Card): void {
+    const cost = this.cardManaCost(card);
+    const available = player.untappedMana;
+    if (available.length < cost) {
+      throw new RuleViolationError(
+        `'${card.name}' costs ${cost} mana but you only have ${available.length} untapped mana.`,
+      );
+    }
+
+    const matching = available.filter((mana) => mana.card.civilization === card.civilization);
+    if (matching.length === 0) {
+      throw new RuleViolationError(
+        `'${card.name}' requires at least 1 ${card.civilization} mana, but you have no untapped ${card.civilization} mana.`,
+      );
+    }
+
+    const other = available.filter((mana) => mana.card.civilization !== card.civilization);
+    const spent = [
+      ...matching.slice(0, cost),
+      ...other.slice(0, Math.max(0, cost - matching.length)),
+    ];
+    if (spent.length < cost) {
+      throw new RuleViolationError('Not enough mana to play this card.');
+    }
+    for (const mana of spent) {
+      mana.isTapped = true;
+    }
+  }
+
+  private mustAttackList(): CardInstance[] {
+    const active = this.activePlayer;
+    const defender = this.opponent;
+    return active.battleZone.filter((creature) => {
+      if (!creature.card.hasKeyword('AttacksEachTurn')
+        || creature.isTapped
+        || creature.isSummoningSick
+        || creature.attackedThisTurn) {
+        return false;
+      }
+      if (
+        defender.battleZone.length > active.battleZone.length
+        && creature.hasKeywordNow('CannotAttackOutnumbered')
+      ) {
+        return false;
+      }
+      const canAttackPlayer = !creature.hasKeywordNow('CannotAttackPlayers');
+      const canAttackCreature = !creature.hasKeywordNow('CannotAttackCreatures')
+        && defender.battleZone.some((target) =>
+          !target.hasKeywordNow('CannotBeAttacked')
+          && (target.isTapped || creature.hasKeywordNow('CanAttackUntappedCreatures')));
+      return canAttackPlayer || canAttackCreature;
+    });
+  }
+
+  private requireReadyAttacker(active: Player, index: number): CardInstance {
+    if (!Number.isInteger(index) || index < 0 || index >= active.battleZone.length) {
+      throw new RuleViolationError('The attacker index is out of range of the battle zone.');
+    }
+    const attacker = active.battleZone[index];
+    if (!attacker.card.isCreature) {
+      throw new RuleViolationError(`'${attacker.card.name}' is not a creature and cannot attack.`);
+    }
+    if (attacker.isTapped) {
+      throw new RuleViolationError(`'${attacker.card.name}' is tapped.`);
+    }
+    if (attacker.isSummoningSick) {
+      throw new RuleViolationError(`'${attacker.card.name}' has summoning sickness and cannot attack yet.`);
+    }
+    if (
+      attacker.hasKeywordNow('CannotAttackOutnumbered')
+      && this.opponent.battleZone.length > active.battleZone.length
+    ) {
+      throw new RuleViolationError(`'${attacker.card.name}' can't attack while the opponent has more creatures.`);
+    }
+    return attacker;
+  }
+
+  private requireCanAttackPlayers(attacker: CardInstance): void {
+    if (attacker.hasKeywordNow('CannotAttackPlayers')) {
+      throw new RuleViolationError(`'${attacker.card.name}' can't attack players.`);
+    }
+  }
+
+  private requireReadyBlocker(defender: Player, index: number, attacker: CardInstance): CardInstance {
+    if (!Number.isInteger(index) || index < 0 || index >= defender.battleZone.length) {
+      throw new RuleViolationError("The blocker index is out of range of the defender's battle zone.");
+    }
+    const blocker = defender.battleZone[index];
+    if (!blocker.card.isCreature || !blocker.card.hasKeyword('Blocker')) {
+      throw new RuleViolationError(`'${blocker.card.name}' does not have the Blocker keyword and cannot block.`);
+    }
+    if (blocker.isTapped) {
+      throw new RuleViolationError(`'${blocker.card.name}' is tapped and cannot block.`);
+    }
+    if (!this.canBeBlocked(attacker)) {
+      throw new RuleViolationError(`'${attacker.card.name}' cannot be blocked.`);
+    }
+    return blocker;
+  }
+
+  private canBeBlocked(attacker: CardInstance): boolean {
+    return !attacker.hasKeywordNow('Unblockable') && !attacker.hasKeywordNow('Stealth');
+  }
+
+  private ensureBattleEffectsSupported(): void {
+    const board = [...this.player1.battleZone, ...this.player2.battleZone];
+    const unsupported = board.find((creature) => creature.card.effects.length > 0);
+    if (unsupported) {
+      throw new RuleViolationError(
+        `Combat is not yet supported when '${unsupported.card.name}' has card effects.`,
+      );
+    }
+  }
+
+  private battle(attacker: CardInstance, defender: CardInstance): void {
+    const attackerPower = attacker.card.power + attacker.tempPower + attacker.tempAttackPower;
+    const defenderPower = defender.card.power + defender.tempPower;
+    if (attackerPower > defenderPower) {
+      this.destroyCreature(defender);
+    } else if (defenderPower > attackerPower) {
+      this.destroyCreature(attacker);
+    } else {
+      this.destroyCreature(defender);
+      this.destroyCreature(attacker);
+    }
+
+    if (defender.hasKeywordNow('Slayer')) {
+      this.destroyCreature(attacker);
+    }
+    if (attacker.hasKeywordNow('Slayer')) {
+      this.destroyCreature(defender);
+    }
+  }
+
+  private destroyCreature(creature: CardInstance): void {
+    const owner = creature.owner;
+    if (owner === null) {
+      return;
+    }
+    const index = owner.battleZone.indexOf(creature);
+    if (index < 0) {
+      return;
+    }
+    owner.battleZone.splice(index, 1);
+    creature.attackedThisTurn = false;
+    creature.isTapped = false;
+    creature.isSummoningSick = false;
+    creature.tempPower = 0;
+    creature.zone = 'Graveyard';
+    owner.graveyard.push(creature);
+  }
+
+  private breakShields(defender: Player, count: number): void {
+    const broken = defender.shields.splice(0, count);
+    for (const shield of broken) {
+      const instance = new CardInstance(shield, defender);
+      instance.zone = 'Hand';
+      defender.hand.push(instance);
+      if (shield.hasKeyword('ShieldTrigger')) {
+        this.pendingShieldTriggers.push(instance);
+      }
+    }
+    this.shieldTriggerOwner = this.pendingShieldTriggers.length > 0 ? defender : null;
+  }
+
+  private ensureShieldTriggerWindowClosed(): void {
+    if (this.shieldTriggerWindowActive) {
+      throw new RuleViolationError(
+        'Resolve the pending Shield Trigger cards (or decline them) before taking another action.',
+      );
+    }
+  }
+
+  private rejectUnimplementedEffects(card: Card): void {
+    if (card.effects.length > 0) {
+      throw new RuleViolationError(
+        `The NestJS rules engine does not yet support effects on '${card.name}'.`,
+      );
+    }
+  }
+
+  private drawToHand(player: Player, amount: number): void {
+    for (let index = 0; index < amount && player.deck.length > 0; index += 1) {
+      const card = player.deck.shift()!;
+      const instance = new CardInstance(card, player);
+      instance.zone = 'Hand';
+      player.hand.push(instance);
+    }
+  }
+
+  private checkDeckOut(player: Player): void {
+    if (player.deck.length === 0 && this.winner === null) {
+      this.winner = player === this.player1 ? this.player2 : this.player1;
+    }
+  }
+
+  private requireHandCard(player: Player, handIndex: number): void {
+    if (!Number.isInteger(handIndex) || handIndex < 0 || handIndex >= player.hand.length) {
+      throw new RuleViolationError('The hand index is out of range.');
+    }
+  }
+
+  private ensureTurnPhase(required: GamePhase): void {
+    if (this.phase !== required) {
+      throw new RuleViolationError(
+        `This action is only allowed during ${required}. Current phase: ${this.phase}.`,
+      );
+    }
+    this.ensureGameIsRunning();
+  }
+
+  private ensureGameIsRunning(): void {
+    if (this.isGameOver) {
+      throw new RuleViolationError('The game is already over.');
+    }
+  }
+
+  private shuffleDeck(player: Player): void {
+    for (let index = player.deck.length - 1; index > 0; index -= 1) {
+      const value = this.random();
+      if (!(value >= 0 && value < 1)) {
+        throw new RangeError('Random source must return a value in the range [0, 1).');
+      }
+      const swapIndex = Math.floor(value * (index + 1));
+      [player.deck[index], player.deck[swapIndex]] = [player.deck[swapIndex], player.deck[index]];
+    }
+  }
+}

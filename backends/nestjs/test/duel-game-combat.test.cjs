@@ -1,0 +1,166 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { DuelGame } = require('../dist/game/duel-game.js');
+const { Card, CardInstance, Player } = require('../dist/game/model.js');
+const { RuleViolationError } = require('../dist/game/rule-violation.js');
+
+function card(name, { power = 0, keywords = [], cardType = 'Creature' } = {}) {
+  return new Card({
+    id: name,
+    name,
+    civilization: 'Fire',
+    cardType,
+    manaCost: 1,
+    power,
+    keywords,
+  });
+}
+
+function mainGame() {
+  const deck1 = Array.from({ length: 12 }, (_, index) => card(`P1-${index}`));
+  const deck2 = Array.from({ length: 12 }, (_, index) => card(`P2-${index}`));
+  const player1 = new Player('P1', deck1);
+  const player2 = new Player('P2', deck2);
+  const game = new DuelGame(player1, player2, () => 0.5);
+  game.startGame(false);
+  game.startTurn();
+  game.draw();
+  player1.shields.length = 0;
+  player2.shields.length = 0;
+  return { game, player1, player2 };
+}
+
+function putCreature(player, definition, { tapped = false, sick = false } = {}) {
+  const instance = new CardInstance(definition, player);
+  instance.zone = 'BattleZone';
+  instance.isTapped = tapped;
+  instance.isSummoningSick = sick;
+  player.battleZone.push(instance);
+  return instance;
+}
+
+test('direct attack breaks shields into the defender hand and taps the attacker', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Attacker', { power: 5000 }));
+  const shield = card('Shield');
+  player2.shields.push(shield);
+
+  game.attackPlayer(0);
+
+  assert.equal(attacker.isTapped, true);
+  assert.deepEqual(player2.shields, []);
+  assert.equal(player2.hand.at(-1).card, shield);
+  assert.equal(player2.graveyard.length, 0);
+  assert.equal(game.isGameOver, false);
+});
+
+test('a direct attack with no shields wins, while reaching zero shields alone does not', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('First', { power: 5000, keywords: ['DoubleBreaker'] }));
+  player2.shields.push(card('One'), card('Two'));
+
+  game.attackPlayer(0);
+  assert.equal(player2.shieldCount, 0);
+  assert.equal(game.isGameOver, false);
+
+  putCreature(player1, card('Final', { power: 5000 }));
+  game.attackPlayer(1);
+  assert.equal(game.winningPlayer, player1);
+});
+
+test('blocker intercepts and battles, and illegal targets leave combat state unchanged', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Attacker', { power: 3000 }));
+  const blocker = putCreature(player2, card('Blocker', {
+    power: 5000,
+    keywords: ['Blocker'],
+  }), { sick: true });
+  player2.shields.push(card('Shield'));
+
+  assert.throws(() => game.attackCreature(0, 0), RuleViolationError);
+  assert.equal(attacker.isTapped, false);
+  assert.equal(blocker.isTapped, false);
+
+  game.attackPlayer(0, 0);
+
+  assert.equal(attacker.zone, 'Graveyard');
+  assert.equal(blocker.isTapped, true);
+  assert.equal(player2.shieldCount, 1);
+});
+
+test('attack restrictions and summoning sickness are checked before tapping the creature', () => {
+  const { game, player1 } = mainGame();
+  const sick = putCreature(player1, card('Sick', { power: 2000 }), { sick: true });
+
+  assert.throws(() => game.attackPlayer(0), /summoning sickness/);
+  assert.equal(sick.isTapped, false);
+
+  sick.isSummoningSick = false;
+  const restricted = putCreature(player1, card('Restricted', {
+    power: 2000,
+    keywords: ['CannotAttackPlayers'],
+  }));
+  assert.throws(() => game.attackPlayer(1), /can't attack players/);
+  assert.equal(restricted.isTapped, false);
+});
+
+test('combat refuses boards with unported effects before changing state', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, new Card({
+    id: 'EffectAttacker',
+    name: 'EffectAttacker',
+    civilization: 'Fire',
+    cardType: 'Creature',
+    manaCost: 1,
+    power: 3000,
+    effects: [{ id: 'AttackTrigger_Draw', target: 'None', value: 1, data: '' }],
+  }));
+  player2.shields.push(card('Shield'));
+
+  assert.throws(() => game.attackPlayer(0), /Combat is not yet supported/);
+  assert.equal(attacker.isTapped, false);
+  assert.equal(player2.shieldCount, 1);
+});
+
+test('attacks-each-turn creatures must attack when a legal attack exists', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('MustAttack', {
+    power: 3000,
+    keywords: ['AttacksEachTurn'],
+  }));
+  player2.shields.push(card('Shield'));
+
+  assert.throws(() => game.endMainPhase(), /must attack before you can end the turn/);
+  game.attackPlayer(0);
+  game.endMainPhase();
+  assert.equal(game.currentPhase, 'End');
+});
+
+test('a lone Survivor is destroyed at the end of the turn', () => {
+  const { game, player2 } = mainGame();
+  const survivor = putCreature(player2, card('Survivor', {
+    power: 2000,
+    keywords: ['Survivor'],
+  }));
+
+  game.endMainPhase();
+  game.endTurn();
+
+  assert.equal(survivor.zone, 'Graveyard');
+  assert.deepEqual(player2.battleZone, []);
+});
+
+test('shield-trigger window prevents other actions until the defender plays or declines it', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Attacker', { power: 5000 }));
+  player2.shields.push(card('Trigger', { keywords: ['ShieldTrigger'] }));
+
+  game.attackPlayer(0);
+
+  assert.equal(game.shieldTriggerWindowActive, true);
+  assert.deepEqual(game.pendingTriggerHandIndices, [5]);
+  assert.throws(() => game.playManaToManaZone(0), /Resolve the pending Shield Trigger/);
+  const triggered = game.playShieldTrigger(5);
+  assert.equal(triggered.zone, 'BattleZone');
+  assert.equal(game.shieldTriggerWindowActive, false);
+});

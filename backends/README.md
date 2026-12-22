@@ -2,26 +2,28 @@
 
 Backend services for the Duel Masters TCG. The implemented client/server
 integration uses the **.NET 10 backend** for REST APIs and authoritative online
-matches over ASP.NET Core SignalR. The NestJS and Spring Boot projects are
-scaffolds; neither is currently a drop-in alternative to the client.
+matches over ASP.NET Core SignalR. NestJS has an initial REST/persistence
+implementation; Spring Boot remains a scaffold. Neither is currently a
+drop-in alternative to the complete .NET backend.
 
 The implemented .NET server shares its rules source of truth with the client and
 tests: `src/rules/DuelMasters.Domain` (pure C#, zero engine dependencies).
 
 ## Stacks
 
-| Folder         | Stack                      | Transport             | Port | Status                    |
-| -------------- | -------------------------- | --------------------- | ---- | ------------------------- |
-| `dotnet/`      | .NET 10 (EF Core + Npgsql) | REST + JWT, SignalR   | 8080 | Implemented               |
-| `nestjs/`      | NestJS                     | REST + JWT, Socket.IO | 3000 | Scaffold; parity planned  |
-| `spring-boot/` | Spring Boot STOMP          | WebSockets/STOMP      | 8080 | Scaffold only             |
+| Folder         | Stack                      | Transport                     | Port | Status                                  |
+| -------------- | -------------------------- | ----------------------------- | ---- | --------------------------------------- |
+| `dotnet/`      | .NET 10 (EF Core + Npgsql) | REST + JWT, SignalR           | 8080 | Implemented                             |
+| `nestjs/`      | NestJS + PostgreSQL        | REST + JWT; Socket.IO planned | 3000 | REST foundation; match parity in progress |
+| `spring-boot/` | Spring Boot STOMP          | WebSockets/STOMP              | 8080 | Scaffold only                           |
 
 The `dotnet/` server exposes JWT-authenticated REST endpoints over PostgreSQL
 for the card catalog, users, decks, profiles, and rankings. Its `DuelHub`
 SignalR endpoint (`/duel`) hosts server-authoritative matches, including
 reconnect and rematch flows. The client receives viewer-relative game state so
 opponent hidden information stays server-redacted. Shared DTOs are in
-`src/rules/Networking/`. The .NET backend remains the working default.
+`src/rules/Networking/`. The .NET backend remains the only complete match
+backend and the working default.
 
 Endpoints:
 - `POST /api/auth/register` / `POST /api/auth/login` → JWT
@@ -29,22 +31,32 @@ Endpoints:
 - `GET/POST/PUT/DELETE /api/decks/...` (deck rules enforced server-side: exactly 40 cards, max 4 copies)
 
 The .NET card catalog is seeded on startup from `src/resources/data/cards.json`
-(Phase 1 output). The current NestJS directory contains only its Docker scaffold;
-it has no application source or package manifest yet. Spring Boot also remains a
-scaffold.
+(Phase 1 output). NestJS has a built Docker image, SQL migrations, catalog
+seeding, JWT authentication, and REST endpoints for cards, decks, profiles, and
+rankings. Its catalog stores structured effects, evolution requirements, and
+tap abilities for the planned TypeScript engine. The explicit .NET data importer
+preserves account password hashes and copies profiles, decks, match records,
+snapshots, rounds, and results into the separate Nest database. Server-authoritative
+matches are not implemented yet. The TypeScript engine currently covers core
+turn flow, mana, basic summoning, no-effect spells, direct attacks, blockers,
+battles, and basic shield triggers. Cards with unported effects are rejected.
+Full card-effect parity, AI, Socket.IO, and Godot transport selection remain
+outstanding. Spring Boot remains a scaffold.
 
 ## Planned NestJS port
 
-The planned NestJS implementation is a separate backend, not a proxy to .NET.
-It will port the rules engine and AI to TypeScript, implement the existing REST
-and authoritative match behavior, and expose matches over Socket.IO. Godot will
-be able to select Socket.IO or its existing SignalR transport; .NET remains
-available until parity testing is complete.
+NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
+persistence foundation and the first core turn/action rules are in place. The
+remaining work is to complete combat, card effects, snapshots, and AI in
+TypeScript, implement authoritative matches, and expose them over Socket.IO.
+Godot will be able to select Socket.IO or its existing SignalR transport; .NET
+remains available until parity testing is complete.
 
-NestJS will use an isolated PostgreSQL database populated from the current .NET
-database. The existing .NET database and `pgdata` volume must remain untouched.
-The data copy will be an explicit, preflight-checked operation rather than an
-automatic startup action.
+NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`
+volume. The existing .NET database and `backends_pgdata` volume remain
+untouched. Data copy is an explicit operation, not an automatic startup action;
+the importer reads .NET within a read-only transaction and refuses a target
+that contains application data (it may replace a seeded card catalog only).
 
 Parity is not complete until API tests and game scenarios cover hidden
 information, legal actions, vs-AI and human matches, reconnect, rematch,
@@ -58,7 +70,7 @@ Every backend is containerized with a multi-stage `Dockerfile`. Build contexts:
 # .NET 10 (context = repo root: the build copies the shared Domain library)
 docker build -f backends/dotnet/Dockerfile .
 
-# NestJS (target build context; scaffold is not buildable until its app files land)
+# NestJS (self-contained; context = the nestjs folder)
 docker build -f backends/nestjs/Dockerfile backends/nestjs
 
 # Spring Boot (self-contained; context = the spring-boot folder)
@@ -69,6 +81,37 @@ Run the currently implemented .NET stack (PostgreSQL + Redis + API):
 
 ```bash
 docker compose -f backends/docker-compose.yml up --build
+```
+
+Run the NestJS stack separately under the `nestJs-Backend` container name:
+
+```bash
+docker compose -f backends/docker-compose.yml --profile nestjs up --build -d nestjs
+```
+
+The NestJS API and its PostgreSQL host port are bound to `127.0.0.1` for local
+development; neither is exposed on all network interfaces by this stack.
+
+After confirming the Nest target database is empty except for its seeded card
+catalog, an explicit import can be run with a read-only .NET database account:
+
+```bash
+docker compose -f backends/docker-compose.yml --profile nestjs exec \
+  -e DOTNET_DATABASE_URL="postgresql://<read-only-user>:<password>@db:5432/duelmasters" \
+  nestjs npm run data:import
+```
+
+The password in the connection URL must be percent-encoded if it contains URL
+reserved characters. The importer refuses to overwrite accounts, decks, match
+records, or results already in the Nest database.
+
+Run NestJS checks from its project folder:
+
+```bash
+cd backends/nestjs
+npm ci
+npm test
+npm audit
 ```
 
 `.gdignore` in this root tells Godot to ignore the whole tree, and the Godot

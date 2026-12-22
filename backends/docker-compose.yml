@@ -65,7 +65,55 @@ services:
       db:
         condition: service_healthy
 
+  nest-db:
+    image: postgres:16
+    container_name: duel-masters-nest-db
+    profiles: ["nestjs"]
+    environment:
+      POSTGRES_USER: ${NEST_POSTGRES_USER:-duel_nest}
+      POSTGRES_PASSWORD: ${NEST_POSTGRES_PASSWORD:-duel_nest}
+      POSTGRES_DB: ${NEST_POSTGRES_DB:-duelmasters_nest}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - nest_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NEST_POSTGRES_USER:-duel_nest} -d ${NEST_POSTGRES_DB:-duelmasters_nest}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  nestjs:
+    image: duel-masters-nestjs
+    container_name: nestJs-Backend
+    profiles: ["nestjs"]
+    build:
+      context: ./nestjs
+      dockerfile: Dockerfile
+    environment:
+      PORT: 3000
+      DATABASE_URL: "postgresql://${NEST_POSTGRES_USER:-duel_nest}:${NEST_POSTGRES_PASSWORD:-duel_nest}@nest-db:5432/${NEST_POSTGRES_DB:-duelmasters_nest}"
+      JWT_KEY: ${NEST_JWT_KEY:-local-nestjs-key-change-me-to-a-random-32-byte-secret}
+      JWT_ISSUER: "duel-masters"
+      JWT_AUDIENCE: "duel-masters-client"
+      CARD_CATALOG_PATH: /app/cards.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ../src/resources/data/cards.json:/app/cards.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      nest-db:
+        condition: service_healthy
+
 volumes:
   pgdata:
     # Keep the existing local database across the Compose project rename.
     name: backends_pgdata
+  nest_pgdata:
+    name: backends_nest_pgdata
