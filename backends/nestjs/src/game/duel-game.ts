@@ -10,7 +10,13 @@ const supportedEffectIds = new Set([
   'OnDestroyed_Draw',
   'OnDestroyed_ToHand',
   'OnDestroyed_ToMana',
+  'AttackTrigger_ChargeMana',
+  'AttackTrigger_DiscardOpponentRandom',
+  'AttackTrigger_Draw',
+  'AttackTrigger_OpponentDiscardsHand',
+  'AttackTrigger_ReturnFromGraveyard',
   'OnPlay_ChargeMana',
+  'OnPlay_DiscardOpponentRandom',
   'OnPlay_Draw',
   'OnPlay_DestroyAny',
   'OnPlay_DestroyOwnCreature',
@@ -32,6 +38,7 @@ const supportedEffectIds = new Set([
   'Spell_DestroyAny',
   'Spell_DestroyPowerAtMost',
   'Spell_Draw',
+  'Spell_DiscardRandom',
   'Spell_OpponentSacrifice',
   'Spell_ReturnToHand',
   'Spell_ReturnFromGraveyard',
@@ -336,6 +343,7 @@ export class DuelGame {
     attacker.isTapped = true;
     attacker.attackedThisTurn = true;
     this.hasAttackedThisTurn = true;
+    this.resolveAttackTriggers(attacker);
 
     if (blockerIndex !== undefined) {
       const blocker = this.opponent.battleZone[blockerIndex];
@@ -384,6 +392,7 @@ export class DuelGame {
     attacker.isTapped = true;
     attacker.attackedThisTurn = true;
     this.hasAttackedThisTurn = true;
+    this.resolveAttackTriggers(attacker);
     this.battle(attacker, target);
   }
 
@@ -708,6 +717,8 @@ export class DuelGame {
         }
       } else if (effect.id === 'OnPlay_OpponentSacrifice') {
         this.opponentSacrificesCreature(this.opponentOf(owner));
+      } else if (effect.id === 'OnPlay_DiscardOpponentRandom') {
+        this.discardRandom(this.opponentOf(owner), Math.max(1, effect.value));
       } else if (this.isOnPlayTargetEffect(effect.id) && target !== undefined) {
         const targetCreature = this.resolveCreatureTarget(effect, owner, target);
         if (targetCreature !== null) {
@@ -726,6 +737,8 @@ export class DuelGame {
     for (const effect of spell.card.effects) {
       if (effect.id === 'Spell_Draw') {
         this.drawToHand(actor, Math.max(0, effect.value));
+      } else if (effect.id === 'Spell_DiscardRandom') {
+        this.discardRandom(this.opponentOf(actor), Math.max(0, effect.value));
       } else if (effect.id === 'Spell_ChargeMana') {
         this.chargeTopOfDeck(actor);
       } else if (effect.id === 'Spell_DestroyAllCreatures') {
@@ -746,6 +759,26 @@ export class DuelGame {
         if (targetCreature !== null) {
           this.applyTargetedEffect(effect, targetCreature);
         }
+      }
+    }
+  }
+
+  private resolveAttackTriggers(attacker: CardInstance): void {
+    const owner = attacker.owner;
+    if (owner === null) {
+      return;
+    }
+    for (const effect of attacker.card.effects) {
+      if (effect.id === 'AttackTrigger_Draw') {
+        this.drawToHand(owner, Math.max(1, effect.value));
+      } else if (effect.id === 'AttackTrigger_ChargeMana') {
+        this.chargeTopOfDeck(owner);
+      } else if (effect.id === 'AttackTrigger_ReturnFromGraveyard') {
+        this.moveGraveToHand(owner, Math.max(1, effect.value), effect.data);
+      } else if (effect.id === 'AttackTrigger_DiscardOpponentRandom') {
+        this.discardRandom(this.opponentOf(owner), Math.max(1, effect.value));
+      } else if (effect.id === 'AttackTrigger_OpponentDiscardsHand') {
+        this.discardEntireHand(this.opponentOf(owner));
       }
     }
   }
@@ -953,6 +986,26 @@ export class DuelGame {
     null);
     if (victim !== null) {
       this.destroyCreature(victim);
+    }
+  }
+
+  private discardRandom(player: Player, count: number): void {
+    for (let index = 0; index < count && player.hand.length > 0; index += 1) {
+      const value = this.random();
+      if (!(value >= 0 && value < 1)) {
+        throw new RangeError('Random source must return a value in the range [0, 1).');
+      }
+      const cardIndex = Math.floor(value * player.hand.length);
+      const [instance] = player.hand.splice(cardIndex, 1);
+      instance.zone = 'Graveyard';
+      player.graveyard.push(instance);
+    }
+  }
+
+  private discardEntireHand(player: Player): void {
+    for (const instance of player.hand.splice(0)) {
+      instance.zone = 'Graveyard';
+      player.graveyard.push(instance);
     }
   }
 

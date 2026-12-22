@@ -228,3 +228,44 @@ test('empty card races do not match nonempty search filters', () => {
   assert.equal(player1.hand.some((instance) => instance.card === noRace), false);
   assert.equal(player1.deck.includes(noRace), true);
 });
+
+test('on-play discard moves the requested random opponent cards to the graveyard', () => {
+  const { game, player1, player2 } = mainGame();
+  addMana(player1, 1);
+  const creature = addToHand(player1, card('Discard Creature', {
+    effects: [{
+      id: 'OnPlay_DiscardOpponentRandom',
+      target: 'None',
+      value: 2,
+      data: '',
+    }],
+  }));
+  const handSize = player2.hand.length;
+
+  game.summonCreature(player1.hand.indexOf(creature));
+
+  assert.equal(player2.hand.length, handSize - 2);
+  assert.equal(player2.graveyard.length, 2);
+  assert.ok(player2.graveyard.every((instance) => instance.zone === 'Graveyard'));
+});
+
+test('discard spell moves the requested random opponent cards to the graveyard', () => {
+  const { game, player1, player2 } = mainGame();
+  addMana(player1, 1);
+  const spell = addToHand(player1, card('Discard Spell', {
+    cardType: 'Spell',
+    effects: [{
+      id: 'Spell_DiscardRandom',
+      target: 'None',
+      value: 2,
+      data: '',
+    }],
+  }));
+  const handSize = player2.hand.length;
+
+  game.castSpell(player1.hand.indexOf(spell));
+
+  assert.equal(player2.hand.length, handSize - 2);
+  assert.equal(player2.graveyard.length, 2);
+  assert.ok(player2.graveyard.every((instance) => instance.zone === 'Graveyard'));
+});

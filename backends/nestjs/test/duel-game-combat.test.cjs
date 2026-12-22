@@ -4,7 +4,12 @@ const { DuelGame } = require('../dist/game/duel-game.js');
 const { Card, CardInstance, Player } = require('../dist/game/model.js');
 const { RuleViolationError } = require('../dist/game/rule-violation.js');
 
-function card(name, { power = 0, keywords = [], cardType = 'Creature' } = {}) {
+function card(name, {
+  power = 0,
+  keywords = [],
+  cardType = 'Creature',
+  effects = [],
+} = {}) {
   return new Card({
     id: name,
     name,
@@ -13,6 +18,7 @@ function card(name, { power = 0, keywords = [], cardType = 'Creature' } = {}) {
     manaCost: 1,
     power,
     keywords,
+    effects,
   });
 }
 
@@ -113,13 +119,73 @@ test('combat refuses boards with unported effects before changing state', () => 
     cardType: 'Creature',
     manaCost: 1,
     power: 3000,
-    effects: [{ id: 'AttackTrigger_Draw', target: 'None', value: 1, data: '' }],
+    effects: [{ id: 'AttackTrigger_UnportedTestEffect', target: 'None', value: 1, data: '' }],
   }));
   player2.shields.push(card('Shield'));
 
   assert.throws(() => game.attackPlayer(0), /does not yet support effect/);
   assert.equal(attacker.isTapped, false);
   assert.equal(player2.shieldCount, 1);
+});
+
+test('attack triggers draw and charge mana before the attack resolves', () => {
+  const { game, player1, player2 } = mainGame();
+  const attacker = putCreature(player1, card('Trigger Attacker', {
+    power: 3000,
+    effects: [
+      { id: 'AttackTrigger_Draw', target: 'None', value: 1, data: '' },
+      { id: 'AttackTrigger_ChargeMana', target: 'None', value: 0, data: '' },
+    ],
+  }));
+  const drawn = player1.deck[0];
+  const charged = card('Charged');
+  player1.deck.push(charged);
+  player2.shields.push(card('Shield'));
+  const handSize = player1.hand.length;
+
+  game.attackPlayer(0);
+
+  assert.equal(attacker.isTapped, true);
+  assert.equal(player1.hand.length, handSize + 1);
+  assert.equal(player1.hand.at(-1).card, drawn);
+  assert.equal(player1.manaZone.at(-1).card, charged);
+  assert.equal(player2.shieldCount, 0);
+});
+
+test('attack trigger discards the requested number of random opponent cards', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Discard Attacker', {
+    effects: [{
+      id: 'AttackTrigger_DiscardOpponentRandom',
+      target: 'None',
+      value: 2,
+      data: '',
+    }],
+  }));
+  const handSize = player2.hand.length;
+
+  game.attackPlayer(0);
+
+  assert.equal(player2.hand.length, handSize - 2);
+  assert.equal(player2.graveyard.length, 2);
+  assert.ok(player2.graveyard.every((instance) => instance.zone === 'Graveyard'));
+});
+
+test('attack trigger can discard the opponent entire hand', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Hand Discard Attacker', {
+    effects: [{
+      id: 'AttackTrigger_OpponentDiscardsHand',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }));
+
+  game.attackPlayer(0);
+
+  assert.equal(player2.hand.length, 0);
+  assert.equal(player2.graveyard.length, 5);
 });
 
 test('attacks-each-turn creatures must attack when a legal attack exists', () => {

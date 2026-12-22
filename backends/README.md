@@ -40,10 +40,11 @@ snapshots, rounds, and results into the separate Nest database. Server-authorita
 matches are not implemented yet. The TypeScript engine currently covers core
 turn flow, mana, summoning, spells, direct attacks, blockers, battles, basic
 shield triggers, targeted creature effects, deck search, selected graveyard
-and mana-zone movement, opponent sacrifice, draw/charge effects, supported cost
-modifiers, Power Attacker, and destruction replacements. Cards with other
-unported effects are rejected. Full card-effect parity, AI, Socket.IO, and
-Godot transport selection remain outstanding. Spring Boot remains a scaffold.
+and mana-zone movement, selected attack triggers, random hand discard, opponent
+sacrifice, draw/charge effects, supported cost modifiers, Power Attacker, and
+destruction replacements. Cards with other unported effects are rejected. Full
+card-effect parity, AI, Socket.IO, and Godot transport selection remain
+outstanding. Spring Boot remains a scaffold.
 
 ## Planned NestJS port
 
