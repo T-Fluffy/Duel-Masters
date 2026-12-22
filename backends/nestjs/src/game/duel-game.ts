@@ -468,6 +468,10 @@ export class DuelGame {
     return this.pendingShieldTriggers.length > 0;
   }
 
+  get shieldTriggerOwnerPlayer(): Player | null {
+    return this.shieldTriggerOwner;
+  }
+
   get pendingTriggerHandIndices(): number[] {
     if (this.shieldTriggerOwner === null) {
       return [];
