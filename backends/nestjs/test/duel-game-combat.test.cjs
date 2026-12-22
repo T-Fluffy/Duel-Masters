@@ -48,6 +48,14 @@ function putCreature(player, definition, { tapped = false, sick = false } = {}) 
   return instance;
 }
 
+function addMana(player, amount = 1) {
+  for (let index = 0; index < amount; index += 1) {
+    const mana = new CardInstance(card(`Mana-${player.name}-${index}`), player);
+    mana.zone = 'ManaZone';
+    player.manaZone.push(mana);
+  }
+}
+
 test('direct attack breaks shields into the defender hand and taps the attacker', () => {
   const { game, player1, player2 } = mainGame();
   const attacker = putCreature(player1, card('Attacker', { power: 5000 }));
@@ -61,6 +69,28 @@ test('direct attack breaks shields into the defender hand and taps the attacker'
   assert.equal(player2.hand.at(-1).card, shield);
   assert.equal(player2.graveyard.length, 0);
   assert.equal(game.isGameOver, false);
+});
+
+test('race breaker adds one shield per matching allied creature', () => {
+  const { game, player1, player2 } = mainGame();
+  putCreature(player1, card('Crew Breaker', {
+    race: 'Survivor',
+    effects: [{
+      id: 'Breaker_PerOtherRace',
+      target: 'None',
+      value: 0,
+      data: 'Survivor',
+    }],
+  }));
+  putCreature(player1, card('First Survivor', { race: 'Survivor' }));
+  putCreature(player1, card('Second Survivor', { race: 'Survivor' }));
+  putCreature(player1, card('Other Race', { race: 'Beast Folk' }));
+  putCreature(player2, card('Opponent Survivor', { race: 'Survivor' }));
+  player2.shields.push(card('Shield 1'), card('Shield 2'), card('Shield 3'), card('Shield 4'));
+
+  game.attackPlayer(0);
+
+  assert.equal(player2.shieldCount, 1);
 });
 
 test('a direct attack with no shields wins, while reaching zero shields alone does not', () => {
@@ -195,6 +225,49 @@ test('attack restrictions and summoning sickness are checked before tapping the 
   }));
   assert.throws(() => game.attackPlayer(1), /can't attack players/);
   assert.equal(restricted.isTapped, false);
+});
+
+test('Turbo Speed Attacker aura clears existing sickness for its controller only', () => {
+  const { game, player1, player2 } = mainGame();
+  const existing = putCreature(player1, card('Existing Creature'), { sick: true });
+  const enemy = putCreature(player2, card('Enemy'), { sick: true });
+  addMana(player1);
+  const aura = new CardInstance(card('Turbo Aura', {
+    effects: [{
+      id: 'StaticTurbo_SpeedAttackerAll',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }), player1);
+  aura.zone = 'Hand';
+  player1.hand.push(aura);
+
+  const summoned = game.summonCreature(player1.hand.indexOf(aura));
+
+  assert.equal(summoned.isSummoningSick, false);
+  assert.equal(existing.isSummoningSick, false);
+  assert.equal(enemy.isSummoningSick, true);
+});
+
+test('Turbo Speed Attacker aura lets future summons enter without sickness', () => {
+  const { game, player1 } = mainGame();
+  putCreature(player1, card('Turbo Aura', {
+    effects: [{
+      id: 'StaticTurbo_SpeedAttackerAll',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  }));
+  addMana(player1);
+  const fresh = new CardInstance(card('Fresh Trooper'), player1);
+  fresh.zone = 'Hand';
+  player1.hand.push(fresh);
+
+  const summoned = game.summonCreature(player1.hand.indexOf(fresh));
+
+  assert.equal(summoned.isSummoningSick, false);
 });
 
 test('combat refuses boards with unported effects before changing state', () => {

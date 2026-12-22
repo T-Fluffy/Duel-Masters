@@ -22,6 +22,7 @@ const supportedEffectIds = new Set([
   'AttackTrigger_Draw',
   'AttackTrigger_OpponentDiscardsHand',
   'AttackTrigger_ReturnFromGraveyard',
+  'Breaker_PerOtherRace',
   'OnPlay_ChargeMana',
   'OnPlay_DiscardOpponentRandom',
   'OnPlay_Draw',
@@ -61,6 +62,7 @@ const supportedEffectIds = new Set([
   'StaticPower_AttackPerGraveyardCiv',
   'StaticPower_AttackPerOtherCreature',
   'StaticPower_AttackWhileHaveRace',
+  'StaticTurbo_SpeedAttackerAll',
 ]);
 
 export interface CreatureTarget {
@@ -287,7 +289,7 @@ export class DuelGame {
     this.payManaFor(this.activePlayer, card);
     this.activePlayer.hand.splice(handIndex, 1);
     instance.zone = 'BattleZone';
-    instance.isSummoningSick = !card.hasKeyword('SpeedAttacker');
+    instance.isSummoningSick = !this.entersUntapped(this.activePlayer, card);
     this.activePlayer.battleZone.push(instance);
     this.resolveBattleZoneEntry(instance, target);
     return instance;
@@ -372,10 +374,7 @@ export class DuelGame {
       return;
     }
 
-    const breakerCount = attacker.hasKeywordNow('TripleBreaker')
-      ? 3
-      : attacker.hasKeywordNow('DoubleBreaker') ? 2 : 1;
-    this.breakShields(defender, breakerCount);
+    this.breakShields(defender, this.breakerCount(attacker));
   }
 
   attackCreature(attackerIndex: number, targetIndex: number): void {
@@ -440,7 +439,7 @@ export class DuelGame {
     if (instance.card.isCreature) {
       instance.zone = 'BattleZone';
       instance.isTapped = false;
-      instance.isSummoningSick = !instance.card.hasKeyword('SpeedAttacker');
+      instance.isSummoningSick = !this.entersUntapped(owner, instance.card);
       owner.battleZone.push(instance);
       this.resolveBattleZoneEntry(instance, target);
     } else if (instance.card.hasKeyword('Charger')) {
@@ -760,6 +759,11 @@ export class DuelGame {
         if (targetCreature !== null) {
           this.applyTargetedEffect(effect, targetCreature);
         }
+      }
+    }
+    if (this.hasSpeedAttackerAura(owner)) {
+      for (const creature of owner.battleZone) {
+        creature.isSummoningSick = false;
       }
     }
   }
@@ -1184,6 +1188,34 @@ export class DuelGame {
 
   private opponentOf(player: Player): Player {
     return player === this.player1 ? this.player2 : this.player1;
+  }
+
+  private hasSpeedAttackerAura(player: Player): boolean {
+    return player.battleZone.some((creature) =>
+      creature.card.effects.some((effect) => effect.id === 'StaticTurbo_SpeedAttackerAll'));
+  }
+
+  private entersUntapped(player: Player, card: Card): boolean {
+    return card.hasKeyword('SpeedAttacker') || this.hasSpeedAttackerAura(player);
+  }
+
+  private breakerCount(attacker: CardInstance): number {
+    let count = attacker.hasKeywordNow('TripleBreaker')
+      ? 3
+      : attacker.hasKeywordNow('DoubleBreaker') ? 2 : 1;
+    const owner = attacker.owner;
+    if (owner === null) {
+      return count;
+    }
+    for (const effect of attacker.card.effects) {
+      if (effect.id !== 'Breaker_PerOtherRace') {
+        continue;
+      }
+      const race = effect.data.trim().length === 0 ? attacker.card.race : effect.data;
+      count += owner.battleZone.filter((other) =>
+        other !== attacker && this.raceMatches(other.card.race, race)).length;
+    }
+    return count;
   }
 
   private drawToHand(player: Player, amount: number): void {
