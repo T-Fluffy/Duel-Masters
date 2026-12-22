@@ -14,7 +14,7 @@ tests: `src/rules/DuelMasters.Domain` (pure C#, zero engine dependencies).
 | Folder         | Stack                      | Transport                     | Port | Status                                  |
 | -------------- | -------------------------- | ----------------------------- | ---- | --------------------------------------- |
 | `dotnet/`      | .NET 10 (EF Core + Npgsql) | REST + JWT, SignalR           | 8080 | Implemented                             |
-| `nestjs/`      | NestJS + PostgreSQL        | REST + JWT; Socket.IO planned | 3000 | REST foundation; match parity in progress |
+| `nestjs/`      | NestJS + PostgreSQL        | REST + JWT + Socket.IO        | 3000 | Authoritative matches in progress         |
 | `spring-boot/` | Spring Boot STOMP          | WebSockets/STOMP              | 8080 | Scaffold only                           |
 
 The `dotnet/` server exposes JWT-authenticated REST endpoints over PostgreSQL
@@ -34,34 +34,42 @@ The .NET card catalog is seeded on startup from `src/resources/data/cards.json`
 (Phase 1 output). NestJS has a built Docker image, SQL migrations, catalog
 seeding, JWT authentication, and REST endpoints for cards, decks, profiles, and
 rankings. Its catalog stores structured effects, evolution requirements, and
-tap abilities for the planned TypeScript engine. The explicit .NET data importer
+tap abilities for the TypeScript engine. The explicit .NET data importer
 preserves account password hashes and copies profiles, decks, match records,
-snapshots, rounds, and results into the separate Nest database. Server-authoritative
-matches are not implemented yet. The TypeScript engine currently covers core
-turn flow, mana, summoning, spells, direct attacks, blockers, battles, basic
-shield triggers, targeted creature effects, deck search, selected graveyard
-and mana-zone movement, selected attack triggers and resumable player choices,
-random hand discard, opponent sacrifice, multi-target return spells,
-draw/charge effects, selected destruction triggers, attack-tap and
-blocked/unblocked triggers, race-based shield breaking, Turbo Speed Attacker
-aura, supported cost modifiers, continuous and attack-time power modifiers,
-Power Attacker, destruction replacements, and versioned game snapshot/restore
-for the implemented rules, including random state and pending attack or shield
-choices. Viewer-relative game-state serialization keeps opponent hand and
-shield contents redacted. Cards with other unported effects are rejected. Full
-card-effect parity, authoritative match lifecycle, reconnect, AI, Socket.IO,
-and Godot transport selection remain outstanding. Spring Boot remains a
-scaffold.
+snapshots, rounds, and results into the separate Nest database.
+
+NestJS hosts authoritative matches through the Socket.IO `/duel` namespace.
+`HostMatch`, `JoinMatch`, `RejoinMatch`, and `Action` events support persistent
+human matches, authenticated seat recovery after a server restart, idempotent
+action retries, and state broadcasts after successful database checkpoints.
+`Action` currently exposes core turn flow, mana, summon/cast, attacks and
+blocking, shield triggers, attack choices, and surrender. Saved decks are
+ownership-checked and validated; players without a selected deck get a
+40-card basic deck built from supported catalog cards. AI matches, rematches,
+ELO updates, horizontal multi-instance room coordination, and the Godot
+Socket.IO transport are not implemented yet.
+
+The TypeScript engine currently covers core turn flow, mana, summoning, spells,
+direct attacks, blockers, battles, basic shield triggers, targeted creature
+effects, deck search, selected graveyard and mana-zone movement, selected
+attack triggers and resumable player choices, random hand discard, opponent
+sacrifice, multi-target return spells, draw/charge effects, selected
+destruction triggers, attack-tap and blocked/unblocked triggers, race-based
+shield breaking, Turbo Speed Attacker aura, supported cost modifiers,
+continuous and attack-time power modifiers, Power Attacker, destruction
+replacements, and versioned game snapshot/restore for the implemented rules.
+Viewer-relative state serialization redacts opponent hand and shield contents.
+Cards with other unported effects are rejected. Spring Boot remains a scaffold.
 
 ## Planned NestJS port
 
 NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
-persistence foundation, core combat rules, versioned game snapshot/restore, and
-viewer-relative game-state serialization are in place. The remaining work is
-to complete card-effect parity and AI in TypeScript, implement authoritative
-matches and reconnect flows, and expose them over Socket.IO. Godot will be able
-to select Socket.IO or its existing SignalR transport; .NET remains available
-until parity testing is complete.
+persistence foundation, core combat rules, versioned game snapshot/restore,
+viewer-relative state serialization, and the first authoritative human-match
+flow over Socket.IO are in place. The remaining work is to complete
+card-effect parity and AI in TypeScript, add rematches and ELO updates, improve
+match coordination for multiple server instances, and integrate the transport
+with Godot. .NET remains available until parity testing is complete.
 
 NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`
 volume. The existing .NET database and `backends_pgdata` volume remain

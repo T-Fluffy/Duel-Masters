@@ -1,0 +1,1008 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { randomInt, randomUUID } from 'node:crypto';
+import type { PoolClient, QueryResultRow } from 'pg';
+import { DatabaseService } from '../database/database.service';
+import { Card, CardInstance, Player } from '../game/model';
+import type { CardData, CardType, Civilization, Keyword } from '../game/model';
+import { parseCardRulesData } from '../game/card-rules';
+import { DuelGame } from '../game/duel-game';
+import { RuleViolationError } from '../game/rule-violation';
+import { SnapshotRandom } from '../game/snapshot-random';
+import { createDuelGameState, DuelSide, DuelGameState, PendingBlockState } from '../game/game-state';
+import { matchSnapshotVersion, MatchSnapshot } from './match-snapshot';
+
+const codeAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const codeLength = 6;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const civilizations = new Set<Civilization>([
+  'Light', 'Water', 'Darkness', 'Fire', 'Nature', 'Zero',
+]);
+const cardTypes = new Set<CardType>(['Creature', 'Spell', 'EvolutionCreature']);
+const keywords = new Set<Keyword>([
+  'Blocker', 'ShieldTrigger', 'DoubleBreaker', 'TripleBreaker', 'SpeedAttacker',
+  'Slayer', 'PowerAttacker', 'Unblockable', 'CannotAttackPlayers',
+  'CannotAttackCreatures', 'CanAttackUntappedCreatures', 'CannotBeAttacked',
+  'AttacksEachTurn', 'Charger', 'Survivor', 'Stealth',
+  'SummonRequiresSpellCast', 'CannotAttackOutnumbered',
+]);
+
+interface CardRow extends QueryResultRow {
+  id: string;
+  name: string | null;
+  civilization: string | null;
+  cardType: string;
+  manaCost: number;
+  power: number | null;
+  race: string | null;
+  keywords: string[];
+  rulesData: unknown;
+  count?: number;
+}
+
+interface MatchRecordRow extends QueryResultRow {
+  code: string;
+  hostUserId: string | null;
+  hostName: string;
+  hostDeckId: string | null;
+  joinerUserId: string | null;
+  joinerName: string;
+  joinerDeckId: string | null;
+  snapshotJson: unknown;
+  snapshotRevision: string | number;
+  winnerSide: string | null;
+  finishedAtUtc: Date | null;
+  isRanked: boolean;
+}
+
+interface MatchSeat {
+  connectionId: string;
+  userId: string | null;
+  name: string;
+  deckId: string | null;
+  deck: Card[] | null;
+}
+
+interface MatchRoom {
+  code: string;
+  host: MatchSeat;
+  joiner: MatchSeat | null;
+  game: DuelGame | null;
+  roundId: string | null;
+  roundNumber: number;
+  revision: number;
+  pendingBlock: PendingBlockState | null;
+  processedActionKeys: Set<string>;
+  restoredFromDatabase: boolean;
+  persistenceFaulted: boolean;
+}
+
+export interface MatchInfo {
+  matchCode: string;
+  yourSide: DuelSide;
+  yourName: string;
+  opponentName: string;
+}
+
+export interface MatchStateDelivery {
+  connectionId: string;
+  state: DuelGameState;
+}
+
+export interface MatchActionInput {
+  type: string;
+  actionId?: string;
+  [key: string]: unknown;
+}
+
+export interface MatchJoinResult {
+  info: MatchInfo;
+  deliveries: MatchStateDelivery[];
+}
+
+@Injectable()
+export class MatchService {
+  private readonly rooms = new Map<string, MatchRoom>();
+  private readonly connectionSeats = new Map<string, { code: string; side: DuelSide }>();
+  private readonly liveConnections = new Set<string>();
+  private readonly roomLocks = new Map<string, Promise<void>>();
+
+  constructor(private readonly database: DatabaseService) {}
+
+  markConnected(connectionId: string): void {
+    this.liveConnections.add(connectionId);
+  }
+
+  disconnect(connectionId: string): void {
+    const assignment = this.connectionSeats.get(connectionId);
+    this.liveConnections.delete(connectionId);
+    this.connectionSeats.delete(connectionId);
+    if (assignment) {
+      const room = this.rooms.get(assignment.code);
+      if (room?.game?.isGameOver
+        && !this.isSeatConnected(room.host)
+        && (room.joiner === null || !this.isSeatConnected(room.joiner))) {
+        this.rooms.delete(room.code);
+      }
+    }
+  }
+
+  async hostMatch(
+    connectionId: string,
+    userId: string | null,
+    input: { yourName?: unknown; deckId?: unknown; vsAi?: unknown },
+  ): Promise<MatchInfo> {
+    return this.withRoomLock(`connection:${connectionId}`, () =>
+      this.hostMatchLocked(connectionId, userId, input));
+  }
+
+  private async hostMatchLocked(
+    connectionId: string,
+    userId: string | null,
+    input: { yourName?: unknown; deckId?: unknown; vsAi?: unknown },
+  ): Promise<MatchInfo> {
+    if (input.vsAi !== undefined && typeof input.vsAi !== 'boolean') {
+      throw new BadRequestException('vsAi must be a boolean.');
+    }
+    if (this.connectionSeats.has(connectionId)) {
+      throw new ConflictException('This connection already has a seat in a match.');
+    }
+    if (input.vsAi === true) {
+      throw new ConflictException('AI matches are not available yet.');
+    }
+    const name = this.parseName(input.yourName, 'Player 1');
+    const deckId = this.parseDeckId(input.deckId);
+    const deck = await this.loadDeck(userId, deckId);
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const code = this.generateCode();
+      const inserted = await this.database.query<{ code: string }>(
+        `INSERT INTO match_records (code, host_user_id, host_name, host_deck_id)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (code) DO NOTHING
+         RETURNING code`,
+        [code, userId, name, deckId],
+      );
+      if (inserted.length === 0) {
+        continue;
+      }
+
+      const room: MatchRoom = {
+        code,
+        host: { connectionId, userId, name, deckId, deck },
+        joiner: null,
+        game: null,
+        roundId: null,
+        roundNumber: 0,
+        revision: 0,
+        pendingBlock: null,
+        processedActionKeys: new Set(),
+        restoredFromDatabase: false,
+        persistenceFaulted: false,
+      };
+      this.rooms.set(code, room);
+      this.connectionSeats.set(connectionId, { code, side: 'Player1' });
+      return this.matchInfo(room, 'Player1');
+    }
+    throw new ServiceUnavailableException('Could not allocate a unique match code.');
+  }
+
+  async joinMatch(
+    connectionId: string,
+    userId: string | null,
+    input: { matchCode?: unknown; yourName?: unknown; deckId?: unknown },
+  ): Promise<MatchJoinResult> {
+    return this.withRoomLock(`connection:${connectionId}`, () =>
+      this.joinMatchLocked(connectionId, userId, input));
+  }
+
+  private async joinMatchLocked(
+    connectionId: string,
+    userId: string | null,
+    input: { matchCode?: unknown; yourName?: unknown; deckId?: unknown },
+  ): Promise<MatchJoinResult> {
+    if (this.connectionSeats.has(connectionId)) {
+      throw new ConflictException('This connection already has a seat in a match.');
+    }
+    const code = this.parseCode(input.matchCode);
+    return this.withRoomLock(code, async () => {
+      let room = this.rooms.get(code);
+      if (room === undefined) {
+        const restored = await this.restoreRoom(code);
+        if (restored === null) {
+          throw new NotFoundException('No match found with that code.');
+        }
+        room = restored;
+      }
+      if (room.joiner !== null || room.game !== null) {
+        throw new ConflictException('That match is already full.');
+      }
+      if (userId !== null && room.host.userId === userId) {
+        throw new ConflictException('You cannot join your own match with the same account.');
+      }
+
+      const name = this.parseName(input.yourName, 'Player 2');
+      const deckId = this.parseDeckId(input.deckId);
+      const deck = await this.loadDeck(userId, deckId);
+      const random = new SnapshotRandom();
+      const hostDeck = room.host.deck ?? await this.loadDeck(room.host.userId, room.host.deckId);
+      const player1 = new Player(room.host.name, hostDeck);
+      const player2 = new Player(name, deck);
+      const game = new DuelGame(player1, player2, random);
+      game.startGame();
+      const joiner: MatchSeat = { connectionId, userId, name, deckId, deck };
+      const roundId = randomUUID();
+      const snapshot: MatchSnapshot = {
+        version: matchSnapshotVersion,
+        game: game.captureSnapshot(),
+        roundId,
+        roundNumber: 1,
+        processedActionKeys: [],
+        pendingBlock: null,
+      };
+
+      await this.createRound(room, joiner, snapshot);
+      room.joiner = joiner;
+      room.game = game;
+      room.roundId = roundId;
+      room.roundNumber = 1;
+      room.revision = 1;
+      this.rooms.set(code, room);
+      this.connectionSeats.set(connectionId, { code, side: 'Player2' });
+      return {
+        info: this.matchInfo(room, 'Player2'),
+        deliveries: this.stateDeliveries(room),
+      };
+    });
+  }
+
+  async rejoinMatch(
+    connectionId: string,
+    userId: string | null,
+    input: { matchCode?: unknown; yourSide?: unknown },
+  ): Promise<MatchJoinResult> {
+    return this.withRoomLock(`connection:${connectionId}`, () =>
+      this.rejoinMatchLocked(connectionId, userId, input));
+  }
+
+  private async rejoinMatchLocked(
+    connectionId: string,
+    userId: string | null,
+    input: { matchCode?: unknown; yourSide?: unknown },
+  ): Promise<MatchJoinResult> {
+    const code = this.parseCode(input.matchCode);
+    const side = this.parseSide(input.yourSide);
+    const currentSeat = this.connectionSeats.get(connectionId);
+    if (currentSeat && (currentSeat.code !== code || currentSeat.side !== side)) {
+      throw new ConflictException('This connection already has a seat in another match.');
+    }
+    return this.withRoomLock(code, async () => {
+      let room = this.rooms.get(code);
+      if (room?.persistenceFaulted) {
+        const previousRoom = room;
+        const restored = await this.restoreRoom(code);
+        if (restored === null) {
+          throw new ServiceUnavailableException('The durable match state could not be reloaded.');
+        }
+        if (this.isSeatConnected(previousRoom.host)) {
+          restored.host.connectionId = previousRoom.host.connectionId;
+        }
+        if (previousRoom.joiner !== null && restored.joiner !== null
+          && this.isSeatConnected(previousRoom.joiner)) {
+          restored.joiner.connectionId = previousRoom.joiner.connectionId;
+        }
+        room = restored;
+      }
+      if (room === undefined) {
+        const restored = await this.restoreRoom(code);
+        if (restored === null) {
+          throw new NotFoundException('No recoverable active match was found with that code.');
+        }
+        room = restored;
+      }
+      const seat = this.seatFor(room, side);
+      if (seat === null) {
+        throw new ConflictException('You have no seat in that match.');
+      }
+      if (room.restoredFromDatabase && (seat.userId === null || seat.userId !== userId)) {
+        throw new ForbiddenException('Only the authenticated owner of a seat can reclaim it after a server restart.');
+      }
+      if (seat.userId !== null && seat.userId !== userId) {
+        throw new ForbiddenException('That seat belongs to another player.');
+      }
+      if (seat.connectionId && seat.connectionId !== connectionId
+        && this.liveConnections.has(seat.connectionId)) {
+        throw new ConflictException('Your seat is still occupied by an active connection.');
+      }
+      seat.connectionId = connectionId;
+      this.connectionSeats.set(connectionId, { code, side });
+      return {
+        info: this.matchInfo(room, side),
+        deliveries: this.stateDeliveries(room),
+      };
+    });
+  }
+
+  async performAction(
+    connectionId: string,
+    input: MatchActionInput,
+  ): Promise<MatchStateDelivery[]> {
+    if (input === null || typeof input !== 'object' || typeof input.type !== 'string') {
+      throw new BadRequestException('An action type is required.');
+    }
+    const assignment = this.connectionSeats.get(connectionId);
+    if (!assignment) {
+      throw new ForbiddenException('You are not in an active match.');
+    }
+
+    return this.withRoomLock(assignment.code, async () => {
+      const room = this.rooms.get(assignment.code);
+      if (!room?.game) {
+        throw new ConflictException('The match has not started yet.');
+      }
+      if (room.persistenceFaulted) {
+        throw new ServiceUnavailableException(
+          'The match is paused until a player reconnects and reloads the durable state.',
+        );
+      }
+      const actionKey = this.actionKey(assignment.side, input.actionId);
+      if (actionKey !== null && room.processedActionKeys.has(actionKey)) {
+        return this.stateDeliveries(room);
+      }
+      const previous = this.createSnapshot(room);
+      try {
+        this.applyAction(room, assignment.side, input);
+        if (actionKey !== null) {
+          room.processedActionKeys.add(actionKey);
+        }
+      } catch (error) {
+        this.restoreRoomState(room, previous);
+        if (error instanceof RuleViolationError) {
+          throw new BadRequestException(error.message);
+        }
+        if (error instanceof BadRequestException
+          || error instanceof ForbiddenException
+          || error instanceof ConflictException) {
+          throw error;
+        }
+        throw new ServiceUnavailableException(
+          'The match action could not be applied; the game state was restored.',
+          { cause: error },
+        );
+      }
+      try {
+        await this.persistSnapshot(room);
+      } catch (error) {
+        this.restoreRoomState(room, previous);
+        room.persistenceFaulted = true;
+        if (error instanceof ConflictException) {
+          throw error;
+        }
+        throw new ServiceUnavailableException(
+          'The match action could not be saved; the game state was restored.',
+          { cause: error },
+        );
+      }
+      return this.stateDeliveries(room);
+    });
+  }
+
+  private applyAction(room: MatchRoom, side: DuelSide, input: MatchActionInput): void {
+    const game = room.game!;
+    const player = this.playerForSide(game, side);
+    if (input.type === 'Surrender') {
+      game.surrender(player);
+      return;
+    }
+    if (input.type === 'BlockAttack') {
+      this.requireBlockDecision(room, side);
+      const blockerIndex = this.parseIndex(input.blockerIndex, 'blockerIndex');
+      game.attackPlayer(room.pendingBlock!.attackerIndex, blockerIndex);
+      room.pendingBlock = null;
+      return;
+    }
+    if (input.type === 'PassBlock') {
+      this.requireBlockDecision(room, side);
+      game.attackPlayer(room.pendingBlock!.attackerIndex);
+      room.pendingBlock = null;
+      return;
+    }
+    if (room.pendingBlock !== null) {
+      throw new ConflictException('Resolve the pending block decision before taking another action.');
+    }
+    if (input.type === 'PlayShieldTrigger' || input.type === 'DeclineShieldTriggers') {
+      if (game.shieldTriggerOwnerPlayer !== player) {
+        throw new ForbiddenException('Only the Shield Trigger owner may resolve this window.');
+      }
+      if (input.type === 'DeclineShieldTriggers') {
+        game.declineShieldTriggers();
+      } else {
+        const handIndex = this.parseIndex(input.handIndex, 'handIndex');
+        game.playShieldTrigger(handIndex, this.parseTarget(game, input));
+      }
+      return;
+    }
+
+    this.requireActiveSide(game, side);
+    switch (input.type) {
+      case 'StartTurn':
+        game.startTurn();
+        return;
+      case 'Draw':
+        game.draw();
+        return;
+      case 'PlayMana':
+        game.playManaToManaZone(this.parseIndex(input.handIndex, 'handIndex'));
+        return;
+      case 'SummonCreature':
+        game.summonCreature(
+          this.parseIndex(input.handIndex, 'handIndex'),
+          this.parseTarget(game, input),
+        );
+        return;
+      case 'CastSpell':
+        game.castSpell(
+          this.parseIndex(input.handIndex, 'handIndex'),
+          this.parseTargets(game, input),
+        );
+        return;
+      case 'AttackPlayer': {
+        const attackerIndex = this.parseIndex(input.attackerIndex, 'attackerIndex');
+        game.validatePlayerAttack(attackerIndex);
+        const blocks = game.readyBlockerIndices(attackerIndex);
+        if (blocks.length > 0) {
+          room.pendingBlock = {
+            attackerIndex,
+            blocksAvailable: blocks.length,
+          };
+        } else {
+          game.attackPlayer(attackerIndex);
+        }
+        return;
+      }
+      case 'AttackCreature':
+        game.attackCreature(
+          this.parseIndex(input.attackerIndex, 'attackerIndex'),
+          this.parseIndex(input.targetIndex, 'targetIndex'),
+        );
+        return;
+      case 'AttackDecisionAcceptLookAtShields':
+        game.acceptAttackLookAtShields(this.parseIndices(input.shieldIndices, 'shieldIndices'));
+        return;
+      case 'AttackDecisionAcceptSearchToHand':
+        game.acceptAttackSearchToHand();
+        return;
+      case 'AttackDecisionAcceptDestroy':
+        game.acceptAttackDestroy(
+          this.parseTargetPlayer(game, input),
+          this.parseIndex(input.targetIndex, 'targetIndex'),
+        );
+        return;
+      case 'AttackDecisionDecline':
+        game.declineAttackDecision();
+        return;
+      case 'EndMainPhase':
+        game.endMainPhase();
+        return;
+      case 'EndTurn':
+        game.endTurn();
+        return;
+      default:
+        throw new BadRequestException(`Unsupported match action '${input.type}'.`);
+    }
+  }
+
+  private async createRound(
+    room: MatchRoom,
+    joiner: MatchSeat,
+    snapshot: MatchSnapshot,
+  ): Promise<void> {
+    const roundId = snapshot.roundId;
+    const isRanked = room.host.userId !== null && joiner.userId !== null;
+    await this.database.transaction(async (client) => {
+      const claimed = await client.query(
+        `UPDATE match_records
+         SET joiner_user_id = $1, joiner_name = $2, joiner_deck_id = $3,
+             is_ranked = $4, snapshot_json = $5::jsonb, snapshot_revision = 1
+         WHERE code = $6 AND joiner_name = '' AND finished_at_utc IS NULL
+         RETURNING code`,
+        [
+          joiner.userId, joiner.name, joiner.deckId, isRanked,
+          JSON.stringify(snapshot), room.code,
+        ],
+      );
+      if (claimed.rowCount !== 1) {
+        throw new ConflictException('That match is already full.');
+      }
+      await client.query(
+        `INSERT INTO match_rounds
+         (id, match_code, round_number, host_user_id, host_deck_id,
+          joiner_user_id, joiner_deck_id, is_ranked)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, $7)`,
+        [
+          roundId, room.code, room.host.userId, room.host.deckId,
+          joiner.userId, joiner.deckId, isRanked,
+        ],
+      );
+    });
+  }
+
+  private async persistSnapshot(room: MatchRoom): Promise<void> {
+    const previousRevision = room.revision;
+    const snapshot = this.createSnapshot(room);
+    const nextRevision = previousRevision + 1;
+    snapshot.roundNumber = room.roundNumber;
+    await this.database.transaction(async (client) => {
+      const winnerSide = room.game!.winningPlayer === null
+        ? null
+        : room.game!.winningPlayer === room.game!.player1 ? 'Player1' : 'Player2';
+      const result = await client.query(
+        `UPDATE match_records
+         SET snapshot_json = $1::jsonb, snapshot_revision = $2,
+             finished_at_utc = CASE WHEN $3::text IS NULL THEN finished_at_utc ELSE now() END,
+             winner_side = COALESCE($3, winner_side)
+         WHERE code = $4 AND snapshot_revision = $5
+         RETURNING code`,
+        [JSON.stringify(snapshot), nextRevision, winnerSide, room.code, previousRevision],
+      );
+      if (result.rowCount !== 1) {
+        throw new ConflictException('The durable match state changed; reload before retrying.');
+      }
+      if (winnerSide !== null) {
+        const round = await client.query(
+          `UPDATE match_rounds
+           SET finished_at_utc = COALESCE(finished_at_utc, now()),
+               winner_side = COALESCE(winner_side, $1)
+           WHERE id = $2
+           RETURNING id`,
+          [winnerSide, room.roundId],
+        );
+        if (round.rowCount !== 1) {
+          throw new Error('The active match round is missing.');
+        }
+        await this.insertDuelResult(client, room.host, room, 'Player1', winnerSide);
+        if (room.joiner !== null) {
+          await this.insertDuelResult(client, room.joiner, room, 'Player2', winnerSide);
+        }
+      }
+    });
+    room.revision = nextRevision;
+  }
+
+  private async insertDuelResult(
+    client: PoolClient,
+    seat: MatchSeat,
+    room: MatchRoom,
+    side: DuelSide,
+    winnerSide: string,
+  ): Promise<void> {
+    if (seat.userId === null) {
+      return;
+    }
+    await client.query(
+      `INSERT INTO duel_results
+       (user_id, match_code, match_round_id, won, deck_id)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (match_round_id, user_id) DO NOTHING`,
+      [seat.userId, room.code, room.roundId, side === winnerSide, seat.deckId],
+    );
+  }
+
+  private createSnapshot(room: MatchRoom): MatchSnapshot {
+    if (room.game === null || room.roundId === null) {
+      throw new ConflictException('The match has not started yet.');
+    }
+    return {
+      version: matchSnapshotVersion,
+      game: room.game.captureSnapshot(),
+      roundId: room.roundId,
+      roundNumber: room.roundNumber,
+      processedActionKeys: [...room.processedActionKeys],
+      pendingBlock: room.pendingBlock === null ? null : { ...room.pendingBlock },
+    };
+  }
+
+  private restoreRoomState(room: MatchRoom, snapshot: MatchSnapshot): void {
+    room.game = DuelGame.restoreSnapshot(snapshot.game);
+    room.roundId = snapshot.roundId;
+    room.roundNumber = snapshot.roundNumber;
+    room.pendingBlock = snapshot.pendingBlock;
+    room.processedActionKeys = new Set(snapshot.processedActionKeys);
+  }
+
+  private async restoreRoom(code: string): Promise<MatchRoom | null> {
+    const rows = await this.database.query<MatchRecordRow>(
+      `SELECT code, host_user_id AS "hostUserId", host_name AS "hostName",
+              host_deck_id AS "hostDeckId", joiner_user_id AS "joinerUserId",
+              joiner_name AS "joinerName", joiner_deck_id AS "joinerDeckId",
+              snapshot_json AS "snapshotJson", snapshot_revision AS "snapshotRevision",
+              winner_side AS "winnerSide", finished_at_utc AS "finishedAtUtc",
+              is_ranked AS "isRanked"
+       FROM match_records WHERE code = $1`,
+      [code],
+    );
+    const row = rows[0];
+    if (!row) {
+      return null;
+    }
+    const snapshot = this.parseMatchSnapshot(row.snapshotJson);
+    const revision = Number(row.snapshotRevision);
+    if (!Number.isSafeInteger(revision) || revision < 0
+      || (snapshot === null && revision !== 0)
+      || (snapshot !== null && revision < 1)
+      || (snapshot !== null && row.joinerName.length === 0)
+      || (snapshot === null && row.joinerName.length > 0)) {
+      throw new ServiceUnavailableException('The stored match state is inconsistent.');
+    }
+    let game: DuelGame | null = null;
+    try {
+      game = snapshot === null ? null : DuelGame.restoreSnapshot(snapshot.game);
+    } catch (error) {
+      throw new ServiceUnavailableException('The stored match snapshot cannot be restored.', { cause: error });
+    }
+    const room: MatchRoom = {
+      code: row.code,
+      host: {
+        connectionId: '',
+        userId: row.hostUserId,
+        name: row.hostName,
+        deckId: row.hostDeckId,
+        deck: null,
+      },
+      joiner: row.joinerName
+        ? {
+          connectionId: '',
+          userId: row.joinerUserId,
+          name: row.joinerName,
+          deckId: row.joinerDeckId,
+          deck: null,
+        }
+        : null,
+      game,
+      roundId: snapshot?.roundId ?? null,
+      roundNumber: snapshot?.roundNumber ?? 0,
+      revision,
+      pendingBlock: snapshot?.pendingBlock ?? null,
+      processedActionKeys: new Set(snapshot?.processedActionKeys ?? []),
+      restoredFromDatabase: true,
+      persistenceFaulted: false,
+    };
+    this.rooms.set(code, room);
+    return room;
+  }
+
+  private parseMatchSnapshot(value: unknown): MatchSnapshot | null {
+    if (value === null || value === undefined) {
+      return null;
+    }
+    let parsed: unknown = value;
+    if (typeof value === 'string') {
+      try {
+        parsed = JSON.parse(value) as unknown;
+      } catch (error) {
+        throw new ServiceUnavailableException('The stored match snapshot is invalid.', { cause: error });
+      }
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new ServiceUnavailableException('The stored match snapshot is invalid.');
+    }
+    const snapshot = parsed as Partial<MatchSnapshot>;
+    if (snapshot.version !== matchSnapshotVersion
+      || typeof snapshot.roundId !== 'string'
+      || !uuidPattern.test(snapshot.roundId)
+      || !Number.isInteger(snapshot.roundNumber)
+      || (snapshot.roundNumber ?? 0) < 1
+      || !Array.isArray(snapshot.processedActionKeys)
+      || snapshot.processedActionKeys.length > 4096
+      || !snapshot.processedActionKeys.every((key) =>
+        typeof key === 'string' && key.length > 8 && key.length <= 72
+        && (key.startsWith('Player1:') || key.startsWith('Player2:')))
+      || (snapshot.pendingBlock !== null
+        && (typeof snapshot.pendingBlock !== 'object'
+          || !Number.isInteger(snapshot.pendingBlock.attackerIndex)
+          || snapshot.pendingBlock.attackerIndex < 0
+          || !Number.isInteger(snapshot.pendingBlock.blocksAvailable)
+          || snapshot.pendingBlock.blocksAvailable < 1))
+      || !Object.hasOwn(snapshot, 'pendingBlock')
+      || typeof snapshot.game !== 'object'
+      || snapshot.game === null) {
+      throw new ServiceUnavailableException('The stored match snapshot has an unsupported or invalid format.');
+    }
+    return snapshot as MatchSnapshot;
+  }
+
+  private stateDeliveries(room: MatchRoom): MatchStateDelivery[] {
+    if (room.game === null) {
+      return [];
+    }
+    const deliveries: MatchStateDelivery[] = [];
+    for (const [side, seat] of [
+      ['Player1', room.host],
+      ['Player2', room.joiner],
+    ] as const) {
+      if (seat !== null && seat.connectionId && this.liveConnections.has(seat.connectionId)) {
+        deliveries.push({
+          connectionId: seat.connectionId,
+          state: createDuelGameState(room.game, room.code, side, room.pendingBlock),
+        });
+      }
+    }
+    return deliveries;
+  }
+
+  private matchInfo(room: MatchRoom, side: DuelSide): MatchInfo {
+    const opponent = side === 'Player1' ? room.joiner : room.host;
+    const seat = side === 'Player1' ? room.host : room.joiner;
+    if (seat === null) {
+      throw new ConflictException('You have no seat in that match.');
+    }
+    return {
+      matchCode: room.code,
+      yourSide: side,
+      yourName: seat.name,
+      opponentName: opponent?.name ?? '',
+    };
+  }
+
+  private seatFor(room: MatchRoom, side: DuelSide): MatchSeat | null {
+    return side === 'Player1' ? room.host : room.joiner;
+  }
+
+  private isSeatConnected(seat: MatchSeat): boolean {
+    return seat.connectionId !== '' && this.liveConnections.has(seat.connectionId);
+  }
+
+  private playerForSide(game: DuelGame, side: DuelSide): Player {
+    return side === 'Player1' ? game.player1 : game.player2;
+  }
+
+  private requireActiveSide(game: DuelGame, side: DuelSide): void {
+    if (game.activePlayer !== this.playerForSide(game, side)) {
+      throw new ForbiddenException('It is not your turn.');
+    }
+  }
+
+  private requireBlockDecision(room: MatchRoom, side: DuelSide): void {
+    if (room.pendingBlock === null || room.game === null) {
+      throw new ConflictException('There is no attack awaiting a blocking decision.');
+    }
+    const defender = room.game.opponent;
+    if (this.playerForSide(room.game, side) !== defender) {
+      throw new ForbiddenException('Only the defender may answer the block decision.');
+    }
+  }
+
+  private parseTarget(
+    game: DuelGame,
+    input: Record<string, unknown>,
+  ): { owner: Player; index: number } | undefined {
+    if (input.targetSide === undefined && input.targetIndex === undefined) {
+      return undefined;
+    }
+    return {
+      owner: this.parseTargetPlayer(game, input),
+      index: this.parseIndex(input.targetIndex, 'targetIndex'),
+    };
+  }
+
+  private parseTargets(
+    game: DuelGame,
+    input: Record<string, unknown>,
+  ): { owner: Player; index: number }[] {
+    if (input.targets === undefined) {
+      const target = this.parseTarget(game, input);
+      return target === undefined ? [] : [target];
+    }
+    if (!Array.isArray(input.targets)) {
+      throw new BadRequestException('targets must be an array.');
+    }
+    return input.targets.map((value) => {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        throw new BadRequestException('Each target must include a side and index.');
+      }
+      const target = this.parseTarget(game, value as Record<string, unknown>);
+      if (target === undefined) {
+        throw new BadRequestException('Each target must include a side and index.');
+      }
+      return target;
+    });
+  }
+
+  private parseTargetPlayer(game: DuelGame, input: Record<string, unknown>): Player {
+    if (input.targetSide === 'Player1') {
+      return game.player1;
+    }
+    if (input.targetSide === 'Player2') {
+      return game.player2;
+    }
+    throw new BadRequestException('targetSide must be Player1 or Player2.');
+  }
+
+  private parseIndex(value: unknown, field: string): number {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw new BadRequestException(`${field} must be a non-negative integer.`);
+    }
+    return value;
+  }
+
+  private parseIndices(value: unknown, field: string): number[] {
+    if (!Array.isArray(value)) {
+      throw new BadRequestException(`${field} must be an array.`);
+    }
+    return value.map((item) => this.parseIndex(item, field));
+  }
+
+  private actionKey(side: DuelSide, actionId: unknown): string | null {
+    if (actionId === undefined || actionId === null || actionId === '') {
+      return null;
+    }
+    if (typeof actionId !== 'string' || actionId.length > 64 || actionId.trim() === '') {
+      throw new BadRequestException('actionId must be a non-empty string of at most 64 characters.');
+    }
+    return `${side}:${actionId}`;
+  }
+
+  private parseName(value: unknown, fallback: string): string {
+    if (value === undefined || value === null || value === '') {
+      return fallback;
+    }
+    if (typeof value !== 'string') {
+      throw new BadRequestException('Player name must be a string.');
+    }
+    const name = value.trim();
+    if (name.length === 0 || name.length > 64) {
+      throw new BadRequestException('Player name must contain 1 to 64 characters.');
+    }
+    return name;
+  }
+
+  private parseDeckId(value: unknown): string | null {
+    if (value === undefined || value === null || value === '') {
+      return null;
+    }
+    if (typeof value !== 'string' || !uuidPattern.test(value)) {
+      throw new BadRequestException('deckId must be a valid UUID.');
+    }
+    return value;
+  }
+
+  private parseCode(value: unknown): string {
+    if (typeof value !== 'string') {
+      throw new BadRequestException('matchCode is required.');
+    }
+    const code = value.trim().toUpperCase();
+    if (!new RegExp(`^[${codeAlphabet}]{${codeLength}}$`).test(code)) {
+      throw new BadRequestException('matchCode is invalid.');
+    }
+    return code;
+  }
+
+  private parseSide(value: unknown): DuelSide {
+    if (value === 'Player1' || value === 'Player2') {
+      return value;
+    }
+    throw new BadRequestException('yourSide must be Player1 or Player2.');
+  }
+
+  private generateCode(): string {
+    return Array.from({ length: codeLength }, () =>
+      codeAlphabet[randomInt(codeAlphabet.length)]).join('');
+  }
+
+  private async loadDeck(userId: string | null, deckId: string | null): Promise<Card[]> {
+    if (deckId !== null) {
+      if (userId === null) {
+        throw new ForbiddenException('You must sign in to use a saved deck.');
+      }
+      const rows = await this.database.query<CardRow>(
+        `SELECT c.id, c.name, c.civilization, c.card_type AS "cardType",
+                c.mana_cost AS "manaCost", c.power, c.race, c.keywords,
+                c.rules_data AS "rulesData", dc.count
+         FROM decks d
+         JOIN (
+           SELECT deck_id, card_id, SUM(count)::integer AS count
+           FROM deck_cards
+           GROUP BY deck_id, card_id
+         ) dc ON dc.deck_id = d.id
+         JOIN cards c ON c.id = dc.card_id
+         WHERE d.id = $1 AND d.user_id = $2
+         ORDER BY c.id`,
+        [deckId, userId],
+      );
+      const count = rows.reduce((total, row) => total + Number(row.count), 0);
+      if (rows.length === 0 || count !== 40
+        || rows.some((row) => !Number.isInteger(Number(row.count))
+          || Number(row.count) < 1 || Number(row.count) > 4)) {
+        throw new BadRequestException('The saved deck must belong to you and contain exactly 40 cards with at most 4 copies.');
+      }
+      return rows.flatMap((row) => Array.from(
+        { length: Number(row.count) },
+        () => this.createCard(row),
+      ));
+    }
+
+    const rows = await this.database.query<CardRow>(
+      `SELECT id, name, civilization, card_type AS "cardType",
+              mana_cost AS "manaCost", power, race, keywords,
+              rules_data AS "rulesData"
+       FROM cards
+       WHERE COALESCE(rules_data->'effects', '[]'::jsonb) = '[]'::jsonb
+         AND COALESCE(rules_data->'tapAbilities', '[]'::jsonb) = '[]'::jsonb
+         AND keywords <@ $1::text[]
+         AND civilization = ANY($2::text[])
+         AND card_type = ANY($3::text[])
+       ORDER BY id`,
+      [Array.from(keywords), Array.from(civilizations), ['Creature', 'Spell']],
+    );
+    if (rows.length < 10) {
+      throw new ServiceUnavailableException('The card catalog has too few basic cards to build a match deck.');
+    }
+    const random = new SnapshotRandom();
+    const pool = rows.flatMap((row) => Array.from({ length: 4 }, () => this.createCard(row)));
+    const deck: Card[] = [];
+    while (deck.length < 40 && pool.length > 0) {
+      deck.push(pool.splice(Math.floor(random.next() * pool.length), 1)[0]);
+    }
+    if (deck.length !== 40) {
+      throw new ServiceUnavailableException('Could not build a 40-card match deck from the catalog.');
+    }
+    return deck;
+  }
+
+  private createCard(row: CardRow): Card {
+    if (typeof row.id !== 'string' || typeof row.name !== 'string'
+      || typeof row.civilization !== 'string' || !civilizations.has(row.civilization as Civilization)
+      || !cardTypes.has(row.cardType as CardType)
+      || !Number.isInteger(row.manaCost) || row.manaCost < 0
+      || !Array.isArray(row.keywords)
+      || !row.keywords.every((keyword): keyword is Keyword => keywords.has(keyword as Keyword))) {
+      throw new ServiceUnavailableException(`Card catalog row '${row.id}' is invalid.`);
+    }
+    let rules;
+    try {
+      rules = parseCardRulesData(row.rulesData, 0);
+    } catch (error) {
+      throw new ServiceUnavailableException(`Card catalog rules for '${row.id}' are invalid.`, { cause: error });
+    }
+    const data: CardData = {
+      id: row.id,
+      name: row.name,
+      civilization: row.civilization as Civilization,
+      cardType: row.cardType as CardType,
+      manaCost: row.manaCost,
+      power: row.power ?? 0,
+      race: row.race ?? '',
+      keywords: row.keywords,
+      effects: rules.effects,
+      evolutionOf: rules.evolutionOf,
+      tapAbilities: rules.tapAbilities,
+      crewCivilization: rules.crewCivilization,
+    };
+    return new Card(data);
+  }
+
+  private async withRoomLock<T>(code: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.roomLocks.get(code) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.roomLocks.set(code, current);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.roomLocks.get(code) === current) {
+        this.roomLocks.delete(code);
+      }
+    }
+  }
+}

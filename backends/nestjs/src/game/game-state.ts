@@ -3,6 +3,11 @@ import { DuelGame } from './duel-game';
 
 export type DuelSide = 'Player1' | 'Player2';
 
+export interface PendingBlockState {
+  attackerIndex: number;
+  blocksAvailable: number;
+}
+
 export interface MatchCardState {
   instanceId: string;
   cardId: string;
@@ -51,6 +56,9 @@ export interface DuelGameState {
   attackDecisionShieldCount: number;
   attackDecisionValue: number;
   attackDecisionTargets: MatchCardState[];
+  attackPending: boolean;
+  attackPendingAttackerIndex: number;
+  blocksAvailable: number;
   isGameOver: boolean;
   winnerId: string | null;
   players: MatchPlayerState[];
@@ -60,6 +68,7 @@ export function createDuelGameState(
   game: DuelGame,
   matchCode: string,
   viewerSide: DuelSide,
+  pendingBlock: PendingBlockState | null = null,
 ): DuelGameState {
   if (viewerSide !== 'Player1' && viewerSide !== 'Player2') {
     throw new TypeError('Viewer side must be Player1 or Player2.');
@@ -116,6 +125,9 @@ export function createDuelGameState(
       : 0,
     attackDecisionValue: game.attackDecisionWindowActive ? game.attackDecisionValue : 0,
     attackDecisionTargets,
+    attackPending: pendingBlock !== null,
+    attackPendingAttackerIndex: pendingBlock?.attackerIndex ?? -1,
+    blocksAvailable: pendingBlock?.blocksAvailable ?? 0,
     isGameOver: game.isGameOver,
     winnerId: game.winningPlayer === null ? null : sideOf(game, game.winningPlayer),
     players: [

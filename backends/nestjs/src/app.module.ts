@@ -8,6 +8,7 @@ import { DecksModule } from './decks/decks.module';
 import { ProfileModule } from './profile/profile.module';
 import { RankingModule } from './ranking/ranking.module';
 import { CardCatalogSeeder } from './catalog/card-catalog-seeder';
+import { MatchesModule } from './matches/matches.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { CardCatalogSeeder } from './catalog/card-catalog-seeder';
     DecksModule,
     ProfileModule,
     RankingModule,
+    MatchesModule,
   ],
   controllers: [HealthController],
   providers: [CardCatalogSeeder],

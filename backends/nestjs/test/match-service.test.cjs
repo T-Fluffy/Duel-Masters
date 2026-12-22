@@ -1,0 +1,287 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MatchService } = require('../dist/matches/match-service.js');
+
+const hostId = 'c0d26c34-a706-44fe-9d0d-c70d57a41cbc';
+const joinerId = 'b582476e-72c2-42f3-a96b-34e54d92172a';
+
+function catalogRows() {
+  return Array.from({ length: 10 }, (_, index) => ({
+    id: `VANILLA-${index}`,
+    name: `Vanilla ${index}`,
+    civilization: 'Fire',
+    cardType: 'Creature',
+    manaCost: 1,
+    power: 1000,
+    race: '',
+    keywords: [],
+    rulesData: {
+      evolutionOf: '',
+      effects: [],
+      tapAbilities: [],
+      crewCivilization: null,
+    },
+  }));
+}
+
+function createDatabase() {
+  const records = new Map();
+  const rounds = new Map();
+  const results = [];
+  let snapshotWrites = 0;
+  let failSnapshotWrite = false;
+
+  const runQuery = async (text, values = []) => {
+    if (text.includes('FROM cards')) {
+      return { rows: catalogRows(), rowCount: 10 };
+    }
+    if (text.includes('INSERT INTO match_records')) {
+      const [code, hostUserId, hostName, hostDeckId] = values;
+      if (records.has(code)) {
+        return { rows: [], rowCount: 0 };
+      }
+      records.set(code, {
+        code,
+        hostUserId,
+        hostName,
+        hostDeckId,
+        joinerUserId: null,
+        joinerName: '',
+        joinerDeckId: null,
+        snapshotJson: null,
+        snapshotRevision: 0,
+        winnerSide: null,
+        finishedAtUtc: null,
+        isRanked: false,
+      });
+      return { rows: [{ code }], rowCount: 1 };
+    }
+    if (text.includes('UPDATE match_records') && text.includes('joiner_name =')) {
+      const [joinerUserIdValue, joinerName, joinerDeckId, isRanked, snapshot, code] = values;
+      const record = records.get(code);
+      if (!record || record.joinerName !== '' || record.finishedAtUtc !== null) {
+        return { rows: [], rowCount: 0 };
+      }
+      record.joinerUserId = joinerUserIdValue;
+      record.joinerName = joinerName;
+      record.joinerDeckId = joinerDeckId;
+      record.isRanked = isRanked;
+      record.snapshotJson = JSON.parse(snapshot);
+      record.snapshotRevision = 1;
+      return { rows: [{ code }], rowCount: 1 };
+    }
+    if (text.includes('UPDATE match_records') && text.includes('snapshot_revision = $2')) {
+      if (failSnapshotWrite) {
+        failSnapshotWrite = false;
+        throw new Error('Forced snapshot persistence failure.');
+      }
+      const [snapshot, revision, winnerSide, code, previousRevision] = values;
+      const record = records.get(code);
+      if (!record || record.snapshotRevision !== previousRevision) {
+        return { rows: [], rowCount: 0 };
+      }
+      record.snapshotJson = JSON.parse(snapshot);
+      record.snapshotRevision = revision;
+      if (winnerSide !== null) {
+        record.winnerSide = winnerSide;
+        record.finishedAtUtc = new Date();
+      }
+      snapshotWrites += 1;
+      return { rows: [{ code }], rowCount: 1 };
+    }
+    if (text.includes('INSERT INTO match_rounds')) {
+      const [id] = values;
+      rounds.set(id, true);
+      return { rows: [], rowCount: 1 };
+    }
+    if (text.includes('UPDATE match_rounds')) {
+      return { rows: [{ id: values[1] }], rowCount: rounds.has(values[1]) ? 1 : 0 };
+    }
+    if (text.includes('INSERT INTO duel_results')) {
+      results.push(values);
+      return { rows: [], rowCount: 1 };
+    }
+    if (text.includes('FROM match_records WHERE code')) {
+      const record = records.get(values[0]);
+      return { rows: record ? [record] : [], rowCount: record ? 1 : 0 };
+    }
+    throw new Error(`Unexpected SQL in match test: ${text}`);
+  };
+
+  return {
+    records,
+    results,
+    get snapshotWrites() {
+      return snapshotWrites;
+    },
+    failNextSnapshotWrite() {
+      failSnapshotWrite = true;
+    },
+    query: async (text, values) => (await runQuery(text, values)).rows,
+    transaction: async (work) => work({ query: runQuery }),
+  };
+}
+
+test('match service hosts, joins, persists actions once, and restores a seat after restart', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  service.markConnected('socket-joiner');
+
+  const host = await service.hostMatch('socket-host', hostId, { yourName: 'Host' });
+  assert.match(host.matchCode, /^[A-HJ-NP-Z2-9]{6}$/);
+  assert.equal(host.yourSide, 'Player1');
+
+  const joined = await service.joinMatch('socket-joiner', joinerId, {
+    matchCode: host.matchCode,
+    yourName: 'Joiner',
+  });
+  assert.equal(joined.info.yourSide, 'Player2');
+  assert.deepEqual(
+    joined.deliveries.map((delivery) => delivery.state.yourSide).sort(),
+    ['Player1', 'Player2'],
+  );
+  assert.equal(database.records.get(host.matchCode).snapshotRevision, 1);
+
+  const started = await service.performAction('socket-host', {
+    type: 'StartTurn',
+    actionId: 'start-1',
+  });
+  assert.equal(started[0].state.phase, 'Draw');
+  const snapshotWritesBeforeRetry = database.snapshotWrites;
+  const retried = await service.performAction('socket-host', {
+    type: 'StartTurn',
+    actionId: 'start-1',
+  });
+  assert.equal(database.snapshotWrites, snapshotWritesBeforeRetry);
+  assert.equal(retried[0].state.phase, 'Draw');
+
+  await service.performAction('socket-host', {
+    type: 'Draw',
+    actionId: 'draw-1',
+  });
+  await service.performAction('socket-host', {
+    type: 'Surrender',
+    actionId: 'surrender-1',
+  });
+  assert.equal(database.records.get(host.matchCode).winnerSide, 'Player2');
+  assert.equal(database.results.length, 2);
+
+  service.disconnect('socket-joiner');
+  const restartedService = new MatchService(database);
+  restartedService.markConnected('socket-joiner-reconnected');
+  const rejoined = await restartedService.rejoinMatch(
+    'socket-joiner-reconnected',
+    joinerId,
+    { matchCode: host.matchCode, yourSide: 'Player2' },
+  );
+  assert.equal(rejoined.info.yourSide, 'Player2');
+  assert.equal(rejoined.deliveries[0].state.isGameOver, true);
+  assert.equal(rejoined.deliveries[0].state.winnerId, 'Player2');
+});
+
+test('match service rejects a duplicate room join and unauthorized post-restart seat claim', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  service.markConnected('socket-joiner');
+  const host = await service.hostMatch('socket-host', hostId, { yourName: 'Host' });
+  await service.joinMatch('socket-joiner', joinerId, {
+    matchCode: host.matchCode,
+    yourName: 'Joiner',
+  });
+
+  await assert.rejects(
+    () => service.joinMatch('socket-third', null, { matchCode: host.matchCode }),
+    /already full/,
+  );
+
+  const restartedService = new MatchService(database);
+  restartedService.markConnected('socket-unauthorized');
+  await assert.rejects(
+    () => restartedService.rejoinMatch(
+      'socket-unauthorized',
+      null,
+      { matchCode: host.matchCode, yourSide: 'Player1' },
+    ),
+    /authenticated owner/,
+  );
+});
+
+test('one connection cannot claim multiple seats through concurrent host requests', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+
+  const results = await Promise.allSettled([
+    service.hostMatch('socket-host', hostId, { yourName: 'Host A' }),
+    service.hostMatch('socket-host', hostId, { yourName: 'Host B' }),
+  ]);
+
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(database.records.size, 1);
+});
+
+test('a failed snapshot write rolls back the action until reconnect reloads durable state', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  service.markConnected('socket-joiner');
+  const host = await service.hostMatch('socket-host', hostId, { yourName: 'Host' });
+  await service.joinMatch('socket-joiner', joinerId, {
+    matchCode: host.matchCode,
+    yourName: 'Joiner',
+  });
+  database.failNextSnapshotWrite();
+
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'StartTurn',
+      actionId: 'start-after-recovery',
+    }),
+    /could not be saved/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', { type: 'StartTurn' }),
+    /paused until a player reconnects/,
+  );
+
+  const rejoined = await service.rejoinMatch(
+    'socket-host',
+    hostId,
+    { matchCode: host.matchCode, yourSide: 'Player1' },
+  );
+  assert.equal(rejoined.deliveries[0].state.phase, 'Untap');
+  const resumed = await service.performAction('socket-host', {
+    type: 'StartTurn',
+    actionId: 'start-after-recovery',
+  });
+  assert.equal(resumed[0].state.phase, 'Draw');
+});
+
+test('restart recovery rejects malformed persisted pending-block state', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  service.markConnected('socket-joiner');
+  const host = await service.hostMatch('socket-host', hostId, { yourName: 'Host' });
+  await service.joinMatch('socket-joiner', joinerId, {
+    matchCode: host.matchCode,
+    yourName: 'Joiner',
+  });
+  database.records.get(host.matchCode).snapshotJson.pendingBlock = {
+    attackerIndex: -1,
+    blocksAvailable: 0,
+  };
+
+  const restartedService = new MatchService(database);
+  restartedService.markConnected('socket-host-reconnected');
+  await assert.rejects(
+    () => restartedService.rejoinMatch(
+      'socket-host-reconnected',
+      hostId,
+      { matchCode: host.matchCode, yourSide: 'Player1' },
+    ),
+    /unsupported or invalid format/,
+  );
+});
