@@ -4,8 +4,10 @@ const { MatchService } = require('../dist/matches/match-service.js');
 
 const hostId = 'c0d26c34-a706-44fe-9d0d-c70d57a41cbc';
 const joinerId = 'b582476e-72c2-42f3-a96b-34e54d92172a';
+const hostDeckId = '0bdf8307-f55b-45d2-8e29-9275fd95e5c1';
+const joinerDeckId = '182c8496-67b0-4623-8fc7-c78fbdcbe740';
 
-function catalogRows() {
+function catalogRows(count = undefined) {
   return Array.from({ length: 10 }, (_, index) => ({
     id: `VANILLA-${index}`,
     name: `Vanilla ${index}`,
@@ -21,6 +23,7 @@ function catalogRows() {
       tapAbilities: [],
       crewCivilization: null,
     },
+    count,
   }));
 }
 
@@ -28,12 +31,58 @@ function createDatabase() {
   const records = new Map();
   const rounds = new Map();
   const results = [];
+  const decks = new Map([
+    [hostDeckId, hostId],
+    [joinerDeckId, joinerId],
+  ]);
+  const profiles = new Map();
   let snapshotWrites = 0;
   let failSnapshotWrite = false;
 
   const runQuery = async (text, values = []) => {
+    if (text.includes('FROM decks d')) {
+      return { rows: catalogRows(4), rowCount: 10 };
+    }
     if (text.includes('FROM cards')) {
       return { rows: catalogRows(), rowCount: 10 };
+    }
+    if (text.includes('FROM decks WHERE id = $1')) {
+      const owner = decks.get(values[0]);
+      return { rows: owner ? [{ userId: owner }] : [], rowCount: owner ? 1 : 0 };
+    }
+    if (text.includes('INSERT INTO player_profiles')) {
+      const [userId, nickname] = values;
+      if (!profiles.has(userId)) {
+        profiles.set(userId, {
+          userId,
+          nickname,
+          rating: 1000,
+          onlineWins: 0,
+          onlineLosses: 0,
+        });
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (text.includes('FROM player_profiles') && text.includes('FOR UPDATE')) {
+      const rows = [values[0], values[1]]
+        .map((userId) => profiles.get(userId))
+        .filter(Boolean);
+      return { rows, rowCount: rows.length };
+    }
+    if (text.includes('UPDATE player_profiles')) {
+      const [player1Id, player2Id, player1Rating, player2Rating, winnerId] = values;
+      const player1 = profiles.get(player1Id);
+      const player2 = profiles.get(player2Id);
+      if (player1 && player2) {
+        player1.rating = player1Rating;
+        player2.rating = player2Rating;
+        const winner = profiles.get(winnerId);
+        const loser = winnerId === player1Id ? player2 : player1;
+        winner.onlineWins += 1;
+        loser.onlineLosses += 1;
+        return { rows: [], rowCount: 2 };
+      }
+      return { rows: [], rowCount: 0 };
     }
     if (text.includes('INSERT INTO match_records')) {
       const [code, hostUserId, hostName, hostDeckId] = values;
@@ -111,6 +160,7 @@ function createDatabase() {
   return {
     records,
     results,
+    profiles,
     get snapshotWrites() {
       return snapshotWrites;
     },
@@ -128,13 +178,17 @@ test('match service hosts, joins, persists actions once, and restores a seat aft
   service.markConnected('socket-host');
   service.markConnected('socket-joiner');
 
-  const host = await service.hostMatch('socket-host', hostId, { yourName: 'Host' });
+  const host = await service.hostMatch('socket-host', hostId, {
+    yourName: 'Host',
+    deckId: hostDeckId,
+  });
   assert.match(host.matchCode, /^[A-HJ-NP-Z2-9]{6}$/);
   assert.equal(host.yourSide, 'Player1');
 
   const joined = await service.joinMatch('socket-joiner', joinerId, {
     matchCode: host.matchCode,
     yourName: 'Joiner',
+    deckId: joinerDeckId,
   });
   assert.equal(joined.info.yourSide, 'Player2');
   assert.deepEqual(
@@ -166,6 +220,16 @@ test('match service hosts, joins, persists actions once, and restores a seat aft
   });
   assert.equal(database.records.get(host.matchCode).winnerSide, 'Player2');
   assert.equal(database.results.length, 2);
+  assert.equal(database.profiles.get(hostId).rating, 984);
+  assert.equal(database.profiles.get(hostId).onlineLosses, 1);
+  assert.equal(database.profiles.get(joinerId).rating, 1016);
+  assert.equal(database.profiles.get(joinerId).onlineWins, 1);
+  await service.performAction('socket-host', {
+    type: 'Surrender',
+    actionId: 'surrender-1',
+  });
+  assert.equal(database.results.length, 2);
+  assert.equal(database.profiles.get(joinerId).onlineWins, 1);
 
   service.disconnect('socket-joiner');
   const restartedService = new MatchService(database);

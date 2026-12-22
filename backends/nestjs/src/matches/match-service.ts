@@ -16,6 +16,7 @@ import { DuelGame } from '../game/duel-game';
 import { RuleViolationError } from '../game/rule-violation';
 import { SnapshotRandom } from '../game/snapshot-random';
 import { createDuelGameState, DuelSide, DuelGameState, PendingBlockState } from '../game/game-state';
+import { applyEloRating } from './elo-rating';
 import { matchSnapshotVersion, MatchSnapshot } from './match-snapshot';
 
 const codeAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -78,6 +79,7 @@ interface MatchRoom {
   roundId: string | null;
   roundNumber: number;
   revision: number;
+  isRanked: boolean;
   pendingBlock: PendingBlockState | null;
   processedActionKeys: Set<string>;
   restoredFromDatabase: boolean;
@@ -182,6 +184,7 @@ export class MatchService {
         roundId: null,
         roundNumber: 0,
         revision: 0,
+        isRanked: false,
         pendingBlock: null,
         processedActionKeys: new Set(),
         restoredFromDatabase: false,
@@ -254,6 +257,7 @@ export class MatchService {
       room.roundId = roundId;
       room.roundNumber = 1;
       room.revision = 1;
+      room.isRanked = room.host.userId !== null && joiner.userId !== null;
       this.rooms.set(code, room);
       this.connectionSeats.set(connectionId, { code, side: 'Player2' });
       return {
@@ -540,7 +544,7 @@ export class MatchService {
     const nextRevision = previousRevision + 1;
     snapshot.roundNumber = room.roundNumber;
     await this.database.transaction(async (client) => {
-      const winnerSide = room.game!.winningPlayer === null
+      const winnerSide: DuelSide | null = room.game!.winningPlayer === null
         ? null
         : room.game!.winningPlayer === room.game!.player1 ? 'Player1' : 'Player2';
       const result = await client.query(
@@ -558,22 +562,105 @@ export class MatchService {
       if (winnerSide !== null) {
         const round = await client.query(
           `UPDATE match_rounds
-           SET finished_at_utc = COALESCE(finished_at_utc, now()),
-               winner_side = COALESCE(winner_side, $1)
-           WHERE id = $2
+           SET finished_at_utc = now(), winner_side = $1
+           WHERE id = $2 AND finished_at_utc IS NULL
            RETURNING id`,
           [winnerSide, room.roundId],
         );
-        if (round.rowCount !== 1) {
-          throw new Error('The active match round is missing.');
-        }
-        await this.insertDuelResult(client, room.host, room, 'Player1', winnerSide);
-        if (room.joiner !== null) {
-          await this.insertDuelResult(client, room.joiner, room, 'Player2', winnerSide);
+        if (round.rowCount === 1) {
+          await this.recordRoundResults(client, room, winnerSide);
+        } else {
+          const existingRound = await client.query(
+            'SELECT id FROM match_rounds WHERE id = $1',
+            [room.roundId],
+          );
+          if (existingRound.rowCount !== 1) {
+            throw new Error('The active match round is missing.');
+          }
         }
       }
     });
     room.revision = nextRevision;
+  }
+
+  private async recordRoundResults(
+    client: PoolClient,
+    room: MatchRoom,
+    winnerSide: DuelSide,
+  ): Promise<void> {
+    const playedAt = new Date();
+    const owners = new Map<DuelSide, string>();
+    for (const [side, seat] of [
+      ['Player1', room.host],
+      ['Player2', room.joiner],
+    ] as const) {
+      if (seat === null || seat.userId === null || seat.deckId === null) {
+        continue;
+      }
+      const deckOwner = await client.query<{ userId: string }>(
+        'SELECT user_id AS "userId" FROM decks WHERE id = $1',
+        [seat.deckId],
+      );
+      if (deckOwner.rows[0]?.userId !== seat.userId) {
+        continue;
+      }
+      owners.set(side, seat.userId);
+      await this.insertDuelResult(client, seat, room, side, winnerSide, playedAt);
+    }
+
+    const player1Id = owners.get('Player1');
+    const player2Id = owners.get('Player2');
+    if (!room.isRanked || player1Id === undefined || player2Id === undefined
+      || player1Id === player2Id) {
+      return;
+    }
+    await this.updateRankings(client, player1Id, player2Id, winnerSide, playedAt);
+  }
+
+  private async updateRankings(
+    client: PoolClient,
+    player1Id: string,
+    player2Id: string,
+    winnerSide: DuelSide,
+    playedAt: Date,
+  ): Promise<void> {
+    for (const userId of [player1Id, player2Id]) {
+      await client.query(
+        `INSERT INTO player_profiles (user_id, nickname)
+         VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING`,
+        [userId, `Player-${userId.replaceAll('-', '')}`],
+      );
+    }
+    const profiles = await client.query<{ userId: string; rating: number }>(
+      `SELECT user_id AS "userId", rating FROM player_profiles
+       WHERE user_id = $1 OR user_id = $2 FOR UPDATE`,
+      [player1Id, player2Id],
+    );
+    const ratings = new Map(profiles.rows.map((profile) => [profile.userId, Number(profile.rating)]));
+    const player1Rating = ratings.get(player1Id);
+    const player2Rating = ratings.get(player2Id);
+    if (player1Rating === undefined || player2Rating === undefined) {
+      throw new Error('A ranked player profile could not be loaded.');
+    }
+    const player1Won = winnerSide === 'Player1';
+    const { winner, loser } = player1Won
+      ? applyEloRating(player1Rating, player2Rating)
+      : applyEloRating(player2Rating, player1Rating);
+    const player1NewRating = player1Won ? winner : loser;
+    const player2NewRating = player1Won ? loser : winner;
+    const winnerId = player1Won ? player1Id : player2Id;
+    const updated = await client.query(
+      `UPDATE player_profiles
+       SET rating = CASE WHEN user_id = $1 THEN $3 ELSE $4 END,
+           online_wins = online_wins + CASE WHEN user_id = $5 THEN 1 ELSE 0 END,
+           online_losses = online_losses + CASE WHEN user_id = $5 THEN 0 ELSE 1 END,
+           updated_at_utc = $6
+       WHERE user_id = $1 OR user_id = $2`,
+      [player1Id, player2Id, player1NewRating, player2NewRating, winnerId, playedAt],
+    );
+    if (updated.rowCount !== 2) {
+      throw new Error('Both ranked player profiles must be updated together.');
+    }
   }
 
   private async insertDuelResult(
@@ -581,17 +668,18 @@ export class MatchService {
     seat: MatchSeat,
     room: MatchRoom,
     side: DuelSide,
-    winnerSide: string,
+    winnerSide: DuelSide,
+    playedAt: Date,
   ): Promise<void> {
-    if (seat.userId === null) {
+    if (seat.userId === null || seat.deckId === null) {
       return;
     }
     await client.query(
       `INSERT INTO duel_results
-       (user_id, match_code, match_round_id, won, deck_id)
-       VALUES ($1, $2, $3, $4, $5)
+       (user_id, match_code, match_round_id, won, deck_id, played_at_utc)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (match_round_id, user_id) DO NOTHING`,
-      [seat.userId, room.code, room.roundId, side === winnerSide, seat.deckId],
+      [seat.userId, room.code, room.roundId, side === winnerSide, seat.deckId, playedAt],
     );
   }
 
@@ -669,6 +757,7 @@ export class MatchService {
       roundId: snapshot?.roundId ?? null,
       roundNumber: snapshot?.roundNumber ?? 0,
       revision,
+      isRanked: row.isRanked,
       pendingBlock: snapshot?.pendingBlock ?? null,
       processedActionKeys: new Set(snapshot?.processedActionKeys ?? []),
       restoredFromDatabase: true,
