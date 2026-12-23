@@ -71,7 +71,7 @@ services:
     profiles: ["nestjs"]
     environment:
       POSTGRES_USER: ${NEST_POSTGRES_USER:-duel_nest}
-      POSTGRES_PASSWORD: ${NEST_POSTGRES_PASSWORD:-duel_nest}
+      POSTGRES_PASSWORD: ${NEST_POSTGRES_PASSWORD:?Set NEST_POSTGRES_PASSWORD in backends/nestjs/.env}
       POSTGRES_DB: ${NEST_POSTGRES_DB:-duelmasters_nest}
     ports:
       - "127.0.0.1:5433:5432"
@@ -92,8 +92,8 @@ services:
       dockerfile: Dockerfile
     environment:
       PORT: 3000
-      DATABASE_URL: "postgresql://${NEST_POSTGRES_USER:-duel_nest}:${NEST_POSTGRES_PASSWORD:-duel_nest}@nest-db:5432/${NEST_POSTGRES_DB:-duelmasters_nest}"
-      JWT_KEY: ${NEST_JWT_KEY:-local-nestjs-key-change-me-to-a-random-32-byte-secret}
+      DATABASE_URL: "postgresql://${NEST_POSTGRES_USER:-duel_nest}:${NEST_POSTGRES_PASSWORD:?Set NEST_POSTGRES_PASSWORD in backends/nestjs/.env}@nest-db:5432/${NEST_POSTGRES_DB:-duelmasters_nest}"
+      JWT_KEY: ${NEST_JWT_KEY:?Set NEST_JWT_KEY in backends/nestjs/.env}
       JWT_ISSUER: "duel-masters"
       JWT_AUDIENCE: "duel-masters-client"
       CARD_CATALOG_PATH: /app/cards.json

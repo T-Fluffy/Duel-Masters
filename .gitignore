@@ -35,6 +35,7 @@ assets/art/cards/**/*.jpg.import
 # NestJS backend
 backends/nestjs/node_modules/
 backends/nestjs/dist/
+backends/nestjs/.env
 
 # Spring Boot backend
 backends/spring-boot/target/

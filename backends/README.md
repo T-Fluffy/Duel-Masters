@@ -108,8 +108,32 @@ docker compose -f backends/docker-compose.yml up --build
 Run the NestJS stack separately under the `nestJs-Backend` container name:
 
 ```bash
-docker compose -f backends/docker-compose.yml --profile nestjs up --build -d nestjs
+cp backends/nestjs/.env.example backends/nestjs/.env
+# Set NEST_POSTGRES_PASSWORD and NEST_JWT_KEY in backends/nestjs/.env.
+docker compose --env-file backends/nestjs/.env \
+  -f backends/docker-compose.yml --profile nestjs up --build -d nestjs
 ```
+
+The local `.env` file is git-ignored. Use unique, randomly generated values
+for both required secrets; the database password should use URL-safe
+characters because Compose places it in `DATABASE_URL`. Do not commit `.env`
+or paste production credentials into Compose files. For deployed environments,
+inject these values from the platform's secret manager instead. Compose fails
+early if either required value is missing.
+
+For an existing `nest_pgdata` volume, changing `NEST_POSTGRES_PASSWORD` in the
+environment does not change the password already stored inside PostgreSQL.
+Before recreating the API, connect to the running database with:
+
+```bash
+docker compose --env-file backends/nestjs/.env \
+  -f backends/docker-compose.yml --profile nestjs exec nest-db \
+  psql -U duel_nest -d duelmasters_nest
+```
+
+Then run `\password duel_nest` at the `psql` prompt and enter the new password
+from `.env`. Changing `NEST_JWT_KEY` invalidates tokens signed with the old
+key.
 
 The NestJS API and its PostgreSQL host port are bound to `127.0.0.1` for local
 development; neither is exposed on all network interfaces by this stack.
