@@ -109,7 +109,7 @@ Run the NestJS stack separately under the `nestJs-Backend` container name:
 
 ```bash
 cp backends/nestjs/.env.example backends/nestjs/.env
-# Set NEST_POSTGRES_PASSWORD and NEST_JWT_KEY in backends/nestjs/.env.
+# Set the Nest PostgreSQL user, password, database, and JWT key in that file.
 docker compose --env-file backends/nestjs/.env \
   -f backends/docker-compose.yml --profile nestjs up --build -d nestjs
 ```

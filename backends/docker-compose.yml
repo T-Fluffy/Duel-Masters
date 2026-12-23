@@ -70,15 +70,15 @@ services:
     container_name: duel-masters-nest-db
     profiles: ["nestjs"]
     environment:
-      POSTGRES_USER: ${NEST_POSTGRES_USER:-duel_nest}
+      POSTGRES_USER: ${NEST_POSTGRES_USER:?Set NEST_POSTGRES_USER in backends/nestjs/.env}
       POSTGRES_PASSWORD: ${NEST_POSTGRES_PASSWORD:?Set NEST_POSTGRES_PASSWORD in backends/nestjs/.env}
-      POSTGRES_DB: ${NEST_POSTGRES_DB:-duelmasters_nest}
+      POSTGRES_DB: ${NEST_POSTGRES_DB:?Set NEST_POSTGRES_DB in backends/nestjs/.env}
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
       - nest_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${NEST_POSTGRES_USER:-duel_nest} -d ${NEST_POSTGRES_DB:-duelmasters_nest}"]
+      test: ["CMD-SHELL", "pg_isready -U ${NEST_POSTGRES_USER:?Set NEST_POSTGRES_USER in backends/nestjs/.env} -d ${NEST_POSTGRES_DB:?Set NEST_POSTGRES_DB in backends/nestjs/.env}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -92,7 +92,7 @@ services:
       dockerfile: Dockerfile
     environment:
       PORT: 3000
-      DATABASE_URL: "postgresql://${NEST_POSTGRES_USER:-duel_nest}:${NEST_POSTGRES_PASSWORD:?Set NEST_POSTGRES_PASSWORD in backends/nestjs/.env}@nest-db:5432/${NEST_POSTGRES_DB:-duelmasters_nest}"
+      DATABASE_URL: "postgresql://${NEST_POSTGRES_USER:?Set NEST_POSTGRES_USER in backends/nestjs/.env}:${NEST_POSTGRES_PASSWORD:?Set NEST_POSTGRES_PASSWORD in backends/nestjs/.env}@nest-db:5432/${NEST_POSTGRES_DB:?Set NEST_POSTGRES_DB in backends/nestjs/.env}"
       JWT_KEY: ${NEST_JWT_KEY:?Set NEST_JWT_KEY in backends/nestjs/.env}
       JWT_ISSUER: "duel-masters"
       JWT_AUDIENCE: "duel-masters-client"
