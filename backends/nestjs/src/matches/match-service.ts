@@ -61,6 +61,7 @@ interface MatchRecordRow extends QueryResultRow {
   winnerSide: string | null;
   finishedAtUtc: Date | null;
   isRanked: boolean;
+  isBotMatch: boolean;
 }
 
 interface MatchSeat {
@@ -69,6 +70,7 @@ interface MatchSeat {
   name: string;
   deckId: string | null;
   deck: Card[] | null;
+  isBot: boolean;
 }
 
 interface MatchRoom {
@@ -80,6 +82,7 @@ interface MatchRoom {
   roundNumber: number;
   revision: number;
   isRanked: boolean;
+  isBotMatch: boolean;
   pendingBlock: PendingBlockState | null;
   rematchRequestedSides: Set<DuelSide>;
   processedActionKeys: Set<string>;
@@ -162,21 +165,19 @@ export class MatchService {
     if (this.connectionSeats.has(connectionId)) {
       throw new ConflictException('This connection already has a seat in a match.');
     }
-    if (input.vsAi === true) {
-      throw new ConflictException('AI matches are not available yet.');
-    }
     const name = this.parseName(input.yourName, 'Player 1');
     const deckId = this.parseDeckId(input.deckId);
     const deck = await this.loadDeck(userId, deckId);
+    const vsAi = input.vsAi === true;
 
     for (let attempt = 0; attempt < 20; attempt += 1) {
       const code = this.generateCode();
       const inserted = await this.database.query<{ code: string }>(
-        `INSERT INTO match_records (code, host_user_id, host_name, host_deck_id)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO match_records (code, host_user_id, host_name, host_deck_id, is_bot_match)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (code) DO NOTHING
          RETURNING code`,
-        [code, userId, name, deckId],
+        [code, userId, name, deckId, vsAi],
       );
       if (inserted.length === 0) {
         continue;
@@ -184,19 +185,50 @@ export class MatchService {
 
       const room: MatchRoom = {
         code,
-        host: { connectionId, userId, name, deckId, deck },
+        host: { connectionId, userId, name, deckId, deck, isBot: false },
         joiner: null,
         game: null,
         roundId: null,
         roundNumber: 0,
         revision: 0,
         isRanked: false,
+        isBotMatch: vsAi,
         pendingBlock: null,
         rematchRequestedSides: new Set(),
         processedActionKeys: new Set(),
         restoredFromDatabase: false,
         persistenceFaulted: false,
       };
+      if (vsAi) {
+        const aiDeck = await this.loadDeck(null, null);
+        const bot: MatchSeat = {
+          connectionId: `bot:${code}`,
+          userId: null,
+          name: 'AI (Standard)',
+          deckId: null,
+          deck: aiDeck,
+          isBot: true,
+        };
+        const random = new SnapshotRandom();
+        const game = new DuelGame(new Player(name, deck), new Player(bot.name, aiDeck), random);
+        game.startGame();
+        const roundId = randomUUID();
+        const snapshot: MatchSnapshot = {
+          version: matchSnapshotVersion,
+          game: game.captureSnapshot(),
+          roundId,
+          roundNumber: 1,
+          processedActionKeys: [],
+          pendingBlock: null,
+          rematchRequestedSides: [],
+        };
+        await this.createRound(room, bot, snapshot);
+        room.joiner = bot;
+        room.game = game;
+        room.roundId = roundId;
+        room.roundNumber = 1;
+        room.revision = 1;
+      }
       this.rooms.set(code, room);
       this.connectionSeats.set(connectionId, { code, side: 'Player1' });
       return this.matchInfo(room, 'Player1');
@@ -247,7 +279,7 @@ export class MatchService {
       const player2 = new Player(name, deck);
       const game = new DuelGame(player1, player2, random);
       game.startGame();
-      const joiner: MatchSeat = { connectionId, userId, name, deckId, deck };
+      const joiner: MatchSeat = { connectionId, userId, name, deckId, deck, isBot: false };
       const roundId = randomUUID();
       const snapshot: MatchSnapshot = {
         version: matchSnapshotVersion,
@@ -372,7 +404,7 @@ export class MatchService {
       const previous = this.createSnapshot(room);
       room.rematchRequestedSides.add(assignment.side);
       const otherSide: DuelSide = assignment.side === 'Player1' ? 'Player2' : 'Player1';
-      if (!room.rematchRequestedSides.has(otherSide)) {
+      if (!room.joiner?.isBot && !room.rematchRequestedSides.has(otherSide)) {
         try {
           await this.persistSnapshot(room);
         } catch (error) {
@@ -421,6 +453,112 @@ export class MatchService {
       }
       return { restarted: true, deliveries: this.stateDeliveries(room) };
     });
+  }
+
+  private async driveBotAfterAction(room: MatchRoom): Promise<void> {
+    if (!room.isBotMatch || room.joiner?.isBot !== true || room.game === null) {
+      return;
+    }
+    const previous = this.createSnapshot(room);
+    const game = room.game;
+    for (let guard = 0; guard < 300; guard += 1) {
+      if (game.isGameOver) {
+        break;
+      }
+      if (game.shieldTriggerWindowActive) {
+        if (game.shieldTriggerOwnerPlayer === game.player2) {
+          game.declineShieldTriggers();
+          continue;
+        }
+        break;
+      }
+      if (room.pendingBlock !== null) {
+        if (game.opponent !== game.player2) {
+          break;
+        }
+        const attackerIndex = room.pendingBlock.attackerIndex;
+        const blockers = game.readyBlockerIndices(attackerIndex);
+        if (blockers.length === 0) {
+          game.attackPlayer(attackerIndex);
+        } else {
+          const blockerIndex = blockers
+            .sort((left, right) => game.player2.battleZone[right]
+              .card.power - game.player2.battleZone[left].card.power)[0];
+          game.attackPlayer(attackerIndex, blockerIndex);
+        }
+        room.pendingBlock = null;
+        continue;
+      }
+      if (game.activePlayer !== game.player2) {
+        break;
+      }
+      if (game.currentPhase === 'Untap') {
+        game.startTurn();
+        continue;
+      }
+      if (game.currentPhase === 'Draw') {
+        game.draw();
+        continue;
+      }
+      if (game.currentPhase === 'End') {
+        game.endTurn();
+        continue;
+      }
+      if (game.currentPhase !== 'Main') {
+        break;
+      }
+      if (!game.hasChargedManaThisTurn) {
+        const manaIndex = game.player2.hand.findIndex((instance) =>
+          instance.card.cardType === 'Creature' || instance.card.cardType === 'Spell');
+        if (manaIndex >= 0) {
+          game.playManaToManaZone(manaIndex);
+          continue;
+        }
+      }
+      const summonIndex = game.player2.hand.findIndex((instance) =>
+        game.canSummon(game.player2, instance.card));
+      if (summonIndex >= 0) {
+        try {
+          game.summonCreature(summonIndex);
+          continue;
+        } catch {
+          // Try another action when the selected creature cannot enter play.
+        }
+      }
+      if (!game.hasCreatureAttackedThisTurn) {
+        const attackerIndex = game.player2.battleZone.findIndex((instance) =>
+          !instance.isTapped && !instance.isSummoningSick
+          && !instance.card.hasKeyword('CannotAttackPlayers'));
+        if (attackerIndex >= 0) {
+          try {
+            const blocks = game.readyBlockerIndices(attackerIndex);
+            if (blocks.length > 0) {
+              room.pendingBlock = { attackerIndex, blocksAvailable: blocks.length };
+              break;
+            }
+            game.attackPlayer(attackerIndex);
+            continue;
+          } catch {
+            // Continue to end the turn if no legal player attack remains.
+          }
+        }
+      }
+      try {
+        game.endMainPhase();
+      } catch {
+        break;
+      }
+    }
+    try {
+      await this.persistSnapshot(room);
+    } catch (error) {
+      this.restoreRoomState(room, previous);
+      room.persistenceFaulted = true;
+      throw new ServiceUnavailableException(
+        'The bot turn could not be saved; reconnect to reload the durable state.',
+        { cause: error },
+      );
+    }
   }
 
   async performAction(
@@ -483,6 +621,7 @@ export class MatchService {
           { cause: error },
         );
       }
+      await this.driveBotAfterAction(room);
       return this.stateDeliveries(room);
     });
   }
@@ -867,7 +1006,7 @@ export class MatchService {
               joiner_name AS "joinerName", joiner_deck_id AS "joinerDeckId",
               snapshot_json AS "snapshotJson", snapshot_revision AS "snapshotRevision",
               winner_side AS "winnerSide", finished_at_utc AS "finishedAtUtc",
-              is_ranked AS "isRanked"
+              is_ranked AS "isRanked", is_bot_match AS "isBotMatch"
        FROM match_records WHERE code = $1`,
       [code],
     );
@@ -898,6 +1037,7 @@ export class MatchService {
         name: row.hostName,
         deckId: row.hostDeckId,
         deck: null,
+        isBot: false,
       },
       joiner: row.joinerName
         ? {
@@ -906,6 +1046,7 @@ export class MatchService {
           name: row.joinerName,
           deckId: row.joinerDeckId,
           deck: null,
+          isBot: row.isBotMatch,
         }
         : null,
       game,
@@ -913,6 +1054,7 @@ export class MatchService {
       roundNumber: snapshot?.roundNumber ?? 0,
       revision,
       isRanked: row.isRanked,
+      isBotMatch: row.isBotMatch,
       pendingBlock: snapshot?.pendingBlock ?? null,
       rematchRequestedSides: new Set(snapshot?.rematchRequestedSides ?? []),
       processedActionKeys: new Set(snapshot?.processedActionKeys ?? []),

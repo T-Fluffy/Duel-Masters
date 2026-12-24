@@ -85,7 +85,7 @@ function createDatabase() {
       return { rows: [], rowCount: 0 };
     }
     if (text.includes('INSERT INTO match_records')) {
-      const [code, hostUserId, hostName, hostDeckId] = values;
+      const [code, hostUserId, hostName, hostDeckId, isBotMatch = false] = values;
       if (records.has(code)) {
         return { rows: [], rowCount: 0 };
       }
@@ -102,6 +102,7 @@ function createDatabase() {
         winnerSide: null,
         finishedAtUtc: null,
         isRanked: false,
+        isBotMatch,
       });
       return { rows: [{ code }], rowCount: 1 };
     }
@@ -296,6 +297,29 @@ test('match service rejects a duplicate room join and unauthorized post-restart 
     ),
     /authenticated owner/,
   );
+});
+
+test('hostMatch starts a vs-AI match and drives the bot turn', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  const host = await service.hostMatch('socket-host', hostId, {
+    yourName: 'Host',
+    vsAi: true,
+  });
+  assert.equal(database.records.get(host.matchCode).isBotMatch, true);
+  assert.equal(host.opponentName, 'AI (Standard)');
+
+  await service.performAction('socket-host', { type: 'StartTurn' });
+  await service.performAction('socket-host', { type: 'Draw' });
+  await service.performAction('socket-host', { type: 'EndMainPhase' });
+  await service.performAction('socket-host', { type: 'EndTurn' });
+  const state = service.markConnected && await service.rejoinMatch(
+    'socket-host',
+    hostId,
+    { matchCode: host.matchCode, yourSide: 'Player1' },
+  );
+  assert.equal(state.deliveries[0].state.activeSide, 'Player1');
 });
 
 test('one connection cannot claim multiple seats through concurrent host requests', async () => {

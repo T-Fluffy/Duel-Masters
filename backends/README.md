@@ -49,8 +49,10 @@ blocking, shield triggers, attack choices, and surrender. Saved decks are
 ownership-checked and validated; players without a selected deck get a
 40-card basic deck built from supported catalog cards. Ranked results update
 ELO and win/loss totals only when both authenticated players use decks they
-own. AI matches, horizontal multi-instance room coordination, and the Godot
-Socket.IO transport are not implemented yet.
+own. Practice matches can host a server-side standard AI that charges mana,
+summons creatures, attacks, and ends turns. Human rematches restart an AI match
+on the human's request. Horizontal multi-instance room coordination and the
+Godot Socket.IO transport are not implemented yet.
 
 The TypeScript engine currently covers core turn flow, mana, summoning, spells,
 direct attacks, blockers, battles, basic shield triggers, targeted creature

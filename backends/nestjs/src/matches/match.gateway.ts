@@ -87,6 +87,14 @@ export class MatchGateway implements OnGatewayConnection, OnGatewayDisconnect {
       );
       await client.join(this.roomName(info.matchCode));
       client.emit('MatchJoined', info);
+      if (payload.vsAi === true) {
+        const rejoined = await this.matches.rejoinMatch(
+          client.id,
+          this.userId(client),
+          { matchCode: info.matchCode, yourSide: 'Player1' },
+        );
+        this.broadcast(rejoined.deliveries);
+      }
       return info;
     });
   }
