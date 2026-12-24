@@ -73,6 +73,15 @@ jobs:
             8.0.x
             10.0.x
 
+      - name: Set ephemeral NestJS Compose values
+        run: |
+          {
+            echo "NEST_POSTGRES_USER=ci_nest"
+            echo "NEST_POSTGRES_DB=ci_nest"
+            echo "NEST_POSTGRES_PASSWORD=$(openssl rand -hex 32)"
+            echo "NEST_JWT_KEY=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
+
       - name: Start backend stack
         run: docker compose -f backends/docker-compose.yml up -d --build
 
