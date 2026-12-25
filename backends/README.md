@@ -66,15 +66,16 @@ replacements, and versioned game snapshot/restore for the implemented rules.
 Viewer-relative state serialization redacts opponent hand and shield contents.
 Cards with other unported effects are rejected. Spring Boot remains a scaffold.
 
-## Planned NestJS port
+## NestJS parity status
 
 NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
-persistence foundation, core combat rules, versioned game snapshot/restore,
-viewer-relative state serialization, and the first authoritative human-match
-flow over Socket.IO are in place. The remaining work is to complete
-card-effect parity and AI in TypeScript, improve match coordination for
-multiple server instances, and integrate the transport with Godot. .NET remains
-available until parity testing is complete.
+persistence and REST foundation, core combat rules, versioned game
+snapshot/restore, viewer-relative state serialization, authoritative human
+matches, ranked results, rematches, and basic server-side AI over Socket.IO are
+in place. The remaining work is to complete card-effect and action parity,
+improve AI behavior, coordinate matches across multiple server instances, and
+integrate a selectable transport with Godot. .NET remains available until parity
+testing is complete.
 
 NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`
 volume. The existing .NET database and `backends_pgdata` volume remain

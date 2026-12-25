@@ -35,7 +35,7 @@ game, built with:
 | 6 | Shaders, VFX, sound polish | ✅ Done |
 | 7 | Online identity: player profiles (nickname, avatar, bio, DOB), ELO ranking + leaderboard scenes, persistent match registry, surrender | ✅ Done |
 | 8 | Backend hardening & scale foundations: EF migrations, hub seat binding + SignalR JWT, auth rate limiting, API integration tests, opt-in Redis backplane | ✅ Done |
-| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | In progress (REST foundation) |
+| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | In progress (REST, lifecycle, and basic AI present; full parity pending) |
 
 ## Implemented features
 
@@ -216,10 +216,11 @@ for the planned TypeScript engine. Its isolated database can be populated from
 The TypeScript engine now has core turn flow, drawing, mana charging, basic
 summoning, no-effect spells, direct attacks, blockers, battles, and basic shield
 triggers. It also handles basic draw/charge effects, supported cost modifiers,
-Power Attacker, and destruction replacements. Cards with other unported effects
-are rejected rather than silently resolved incorrectly. NestJS is not yet a
-playable match backend: full card-effect parity, AI, Socket.IO match lifecycle,
-and selectable Godot transport remain in progress.
+Power Attacker, destruction replacements, and server-authoritative Socket.IO
+human matches with reconnect, rematch, ranked results, and a basic AI.
+Cards with unported effects are rejected rather than silently resolved incorrectly.
+Full card-effect parity, complete AI behavior, selectable Godot transport, and
+multi-instance match coordination remain in progress.
 The .NET backend remains the working default until NestJS passes parity and
 end-to-end testing. Spring Boot remains a scaffold.
 
