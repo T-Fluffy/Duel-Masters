@@ -154,6 +154,15 @@ The password in the connection URL must be percent-encoded if it contains URL
 reserved characters. The importer refuses to overwrite accounts, decks, match
 records, or results already in the Nest database.
 
+To compare an existing Nest target with the .NET source without changing either
+database, run the read-only verification command with both URLs configured:
+
+```bash
+docker compose -f backends/docker-compose.yml --profile nestjs exec \
+  -e DOTNET_DATABASE_URL="postgresql://<read-only-user>:<password>@db:5432/duelmasters" \
+  nestjs npm run data:verify
+```
+
 Run NestJS checks from its project folder:
 
 ```bash
