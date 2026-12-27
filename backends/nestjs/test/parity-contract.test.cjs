@@ -36,6 +36,8 @@ test('NestJS match action contract stays explicit and matches the parity invento
     'Draw',
     'PlayMana',
     'SummonCreature',
+    'EvolveCreature',
+    'EvolveCreatureTargeted',
     'CastSpell',
     'AttackPlayer',
     'AttackCreature',
@@ -50,8 +52,6 @@ test('NestJS match action contract stays explicit and matches the parity invento
   const knownGaps = [
     'SummonCreatureTargeted',
     'CastSpellTargeted',
-    'EvolveCreature',
-    'EvolveCreatureTargeted',
     'PlayShieldTriggerTargeted',
     'ActivateTapAbility',
     'ActivateTapAbilityTargeted',

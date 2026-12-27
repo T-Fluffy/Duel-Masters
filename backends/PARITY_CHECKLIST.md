@@ -36,6 +36,8 @@ The NestJS match service implements the following action types:
 - `Draw`
 - `PlayMana`
 - `SummonCreature`
+- `EvolveCreature`
+- `EvolveCreatureTargeted`
 - `CastSpell`
 - `AttackPlayer`
 - `AttackCreature`
@@ -55,8 +57,6 @@ The following `.NET` hub actions are not yet implemented by NestJS:
 
 - `SummonCreatureTargeted`
 - `CastSpellTargeted`
-- `EvolveCreature`
-- `EvolveCreatureTargeted`
 - `PlayShieldTriggerTargeted`
 - `ActivateTapAbility`
 - `ActivateTapAbilityTargeted`
@@ -77,7 +77,8 @@ The automated NestJS suite must continue to cover:
 1. Start/draw/untap, mana charging, summon, cast, and end-turn flow.
 2. Direct attacks, creature attacks, blockers, breakers, and battle outcomes.
 3. Shield Trigger windows and attack-choice decisions.
-4. Evolution, targeted summon/cast, and targeted evolution.
+4. Evolution, including matching-race validation, stack cleanup on destruction,
+   and targeted on-play effects; targeted summon/cast remain pending.
 5. Tap abilities for no-target, target, race, shield, and scry behavior.
 6. Crew abilities for no-target, target, and race behavior.
 7. Cost modifiers and static/attack-time power modifiers.

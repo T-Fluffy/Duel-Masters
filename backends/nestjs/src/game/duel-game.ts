@@ -715,6 +715,43 @@ export class DuelGame {
     return instance;
   }
 
+  evolveCreature(handIndex: number, baseIndex: number, target?: CreatureTarget): CardInstance {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot place an evolution creature after a creature has attacked.');
+    }
+    this.requireHandCard(this.activePlayer, handIndex);
+    const instance = this.activePlayer.hand[handIndex];
+    const card = instance.card;
+    if (!card.isEvolution) {
+      throw new RuleViolationError('Only an Evolution creature can be evolved.');
+    }
+    if (!Number.isInteger(baseIndex) || baseIndex < 0
+      || baseIndex >= this.activePlayer.battleZone.length) {
+      throw new RuleViolationError('There is no creature to evolve onto.');
+    }
+    const base = this.activePlayer.battleZone[baseIndex];
+    if (!base.card.isCreature || !this.raceMatches(base.card.race, card.evolutionOf)) {
+      throw new RuleViolationError(
+        `'${card.name}' can only be placed on a ${card.evolutionOf} creature.`,
+      );
+    }
+    this.ensureBattleEffectsSupported();
+    this.ensureEffectsSupported(card);
+    this.validateOnPlayTarget(card, this.activePlayer, target);
+
+    instance.isSummoningSick = !this.entersUntapped(this.activePlayer, card);
+    this.activePlayer.hand.splice(handIndex, 1);
+    instance.underneath.push(base, ...base.underneath);
+    base.underneath.length = 0;
+    base.zone = 'Underneath';
+    this.activePlayer.battleZone[baseIndex] = instance;
+    instance.zone = 'BattleZone';
+    this.resolveBattleZoneEntry(instance, target);
+    return instance;
+  }
+
   castSpell(handIndex: number, targets: readonly CreatureTarget[] = []): CardInstance {
     this.ensureTurnPhase('Main');
     this.ensureShieldTriggerWindowClosed();
@@ -1105,6 +1142,13 @@ export class DuelGame {
     creature.isTapped = false;
     creature.isSummoningSick = false;
     creature.tempPower = 0;
+    for (const underneath of creature.underneath) {
+      if (underneath.owner !== null && underneath.zone === 'Underneath') {
+        underneath.zone = 'Graveyard';
+        underneath.owner.graveyard.push(underneath);
+      }
+    }
+    creature.underneath.length = 0;
     if (creature.card.effects.some((effect) => effect.id === 'OnDestroyed_ToHand')) {
       creature.zone = 'Hand';
       owner.hand.push(creature);

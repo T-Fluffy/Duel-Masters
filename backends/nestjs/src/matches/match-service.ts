@@ -679,6 +679,14 @@ export class MatchService {
           this.parseTarget(game, input),
         );
         return;
+      case 'EvolveCreature':
+      case 'EvolveCreatureTargeted':
+        game.evolveCreature(
+          this.parseIndex(input.handIndex, 'handIndex'),
+          this.parseIndex(input.baseIndex, 'baseIndex'),
+          this.parseTarget(game, input),
+        );
+        return;
       case 'CastSpell':
         game.castSpell(
           this.parseIndex(input.handIndex, 'handIndex'),
