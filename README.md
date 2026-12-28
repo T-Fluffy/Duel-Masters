@@ -35,7 +35,7 @@ game, built with:
 | 6 | Shaders, VFX, sound polish | ✅ Done |
 | 7 | Online identity: player profiles (nickname, avatar, bio, DOB), ELO ranking + leaderboard scenes, persistent match registry, surrender | ✅ Done |
 | 8 | Backend hardening & scale foundations: EF migrations, hub seat binding + SignalR JWT, auth rate limiting, API integration tests, opt-in Redis backplane | ✅ Done |
-| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | In progress (REST, lifecycle, and basic AI present; full parity pending) |
+| 9 | NestJS backend parity: TypeScript rules/AI, Socket.IO transport, isolated PostgreSQL data copy | In progress (authoritative match lifecycle, partial card-effect coverage, AI, and selectable Godot transport; full parity and UI acceptance pending) |
 
 ## Implemented features
 
@@ -59,6 +59,10 @@ game, built with:
   and the live board supports evolution, blocking and shield triggers exactly like
   the hotseat arena. The PvP board uses the Arena composition and card presentation,
   including artwork-only card faces and compact face-down opponent-hand cards.
+- **Selectable online backend** — the Online Duel lobby keeps .NET SignalR as
+  the default and offers NestJS Socket.IO as an opt-in backend. Both transports
+  map the shared client actions and viewer-relative state; NestJS remains under
+  parity and end-to-end acceptance.
 - **100% tap-ability coverage** — the last two modelled tap abilities, shield-look
   (Adomis) and deck scry/reorder (Garatyano), work in the engine, AI, hotseat and
   online matches; `Tap_NotModelled` no longer appears in the shipped catalog.
@@ -208,21 +212,27 @@ hub (`http://127.0.0.1:8080/duel`) for online matches. The server owns match rul
 and sends viewer-relative game snapshots, keeping the opponent's hidden cards
 redacted. Shared networking DTOs live in `src/rules/Networking/`.
 
-The NestJS backend now has a PostgreSQL schema/migration foundation, JWT
-authentication, and REST endpoints for cards, decks, profiles, and rankings.
-Its catalog preserves structured card effects and evolution/tap-ability rules
-for the planned TypeScript engine. Its isolated database can be populated from
-.NET by the explicit import script.
-The TypeScript engine now has core turn flow, drawing, mana charging, basic
-summoning, no-effect spells, direct attacks, blockers, battles, and basic shield
-triggers. It also handles basic draw/charge effects, supported cost modifiers,
-Power Attacker, destruction replacements, and server-authoritative Socket.IO
-human matches with reconnect, rematch, ranked results, and a basic AI.
-Cards with unported effects are rejected rather than silently resolved incorrectly.
-Full card-effect parity, complete AI behavior, selectable Godot transport, and
-multi-instance match coordination remain in progress.
-The .NET backend remains the working default until NestJS passes parity and
-end-to-end testing. Spring Boot remains a scaffold.
+The Online Duel lobby also offers NestJS at
+`http://127.0.0.1:3000/duel` via Socket.IO. NestJS has JWT-authenticated REST
+endpoints, an isolated PostgreSQL schema and explicit .NET data-import tooling,
+authoritative human and practice-vs-AI matches, reconnect/rejoin and rematch
+lifecycle support, ranked results, durable snapshots, and viewer-relative state.
+Its TypeScript rules engine supports core turn flow and a growing set of card
+effects and abilities. Unsupported effects fail closed rather than being
+silently treated as implemented.
+
+NestJS acquires a PostgreSQL advisory lease before serving matches. Its startup
+guard rejects a second match-serving NestJS process while the first process's
+database session holds the lease; it is not horizontal room coordination. The
+isolated two-replica check confirmed that a second process refuses startup and
+a successor can acquire the lease after shutdown.
+
+Acceptance is still partial: an isolated Godot runtime selected NestJS, entered
+Practice vs AI, and completed a mana action. C# client-level private shield-peek
+acknowledgement was also checked, but Godot visual private-result behavior and
+the human host/join, reconnect, and rematch UI flows have not passed acceptance.
+The .NET backend remains the default and the only fully accepted backend; Spring
+Boot remains a scaffold. See `backends/PARITY_CHECKLIST.md` for current gates.
 
 ## Architecture docs
 

@@ -20,8 +20,8 @@ alternative backend.
 | Ranked ELO/results | ✅ | ✅ | ELO and match tests |
 | Persistent rematches | ✅ | ✅ | Match service tests |
 | Basic AI practice matches | ✅ | ✅ | Match and AI tests |
-| Godot transport integration | ✅ SignalR | ⚠️ Opt-in Socket.IO client implemented; isolated C# smoke passed | Separate Godot runtime selected NestJS, entered Practice vs AI, and charged mana; C# private shield-peek acknowledgement also passed. Human host/join, reconnect/rematch, and visual private-result acceptance remain pending |
-| Horizontal multi-instance coordination | Partial Redis backplane | ✅ Fail-closed single active instance; horizontal scaling unsupported | Isolated two-replica test: second process refused startup; successor acquired the lease after shutdown |
+| Godot transport integration | ✅ SignalR (default) | ⚠️ Opt-in Socket.IO client implemented | Isolated Godot runtime selected NestJS, entered Practice vs AI, and completed a mana action. C# private shield-peek acknowledgement passed. Godot human host/join, reconnect/rematch, and visual private-result checks remain pending |
+| Match-instance safety | Partial Redis backplane; rooms remain process-local | ✅ Startup guard refuses a second process while the PostgreSQL lease is held; horizontal scaling unsupported | Isolated two-replica test: second process refused startup; successor acquired the advisory lease after shutdown |
 
 ## Match action contract
 
@@ -113,12 +113,25 @@ The automated NestJS suite must continue to cover:
 14. AI parity for legal turn flow and deterministic scenario decisions.
 15. Multi-instance room ownership or explicit fail-safe behavior.
 
-## Next acceptance gate
+## Current acceptance status and next gates
 
-The first parity task is complete only when:
+The NestJS backend is an independent, opt-in implementation. Its automated
+parity slice has passed the NestJS build/test suite, and the isolated two-process
+lease check passed. A separate Godot runtime also reached a NestJS Practice vs
+AI match and completed a mana action. These checks do **not** make NestJS the
+default or establish full backend parity.
 
-- this document matches the implementation and test inventory;
-- the contract-inventory test is passing;
-- the existing rules, match, snapshot, ELO, and AI tests are passing;
-- the Docker NestJS stack remains healthy;
-- one documented test scenario is runnable from a clean workstation.
+Remaining acceptance gates before considering NestJS a supported replacement:
+
+- Exercise human host/join in the Godot UI against NestJS.
+- Exercise disconnect/rejoin and rematch in the Godot UI.
+- Verify private shield-peek results are delivered only to the activating
+  player's Godot UI; do not expose shield faces in the opponent's snapshots.
+- Continue card-effect/rules parity and AI scenario coverage; keep unsupported
+  effects fail-closed.
+- Repeat the clean-workstation Docker/API and isolated single-instance lease
+  checks as part of the final acceptance run.
+
+Until those gates pass, .NET SignalR remains the Godot default and the
+fully accepted backend. See `../docs/backend-scaleout.md` for the distinction
+between .NET SignalR message fan-out and NestJS's single-instance safety lease.

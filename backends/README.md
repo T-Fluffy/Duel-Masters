@@ -1,10 +1,10 @@
 # Duel Masters Backends
 
-Backend services for the Duel Masters TCG. The implemented client/server
-integration uses the **.NET 10 backend** for REST APIs and authoritative online
-matches over ASP.NET Core SignalR. NestJS has an initial REST/persistence
-implementation; Spring Boot remains a scaffold. Neither is currently a
-drop-in alternative to the complete .NET backend.
+Backend services for the Duel Masters TCG. The **.NET 10 backend** remains the
+default and only fully accepted backend for REST APIs and authoritative online
+matches over ASP.NET Core SignalR. NestJS is a separately selectable, actively
+developed backend with an authoritative match service and partial gameplay
+parity; it is not yet a drop-in replacement. Spring Boot remains a scaffold.
 
 The implemented .NET server shares its rules source of truth with the client and
 tests: `src/rules/DuelMasters.Domain` (pure C#, zero engine dependencies).
@@ -14,7 +14,7 @@ tests: `src/rules/DuelMasters.Domain` (pure C#, zero engine dependencies).
 | Folder         | Stack                      | Transport                     | Port | Status                                  |
 | -------------- | -------------------------- | ----------------------------- | ---- | --------------------------------------- |
 | `dotnet/`      | .NET 10 (EF Core + Npgsql) | REST + JWT, SignalR           | 8080 | Implemented                             |
-| `nestjs/`      | NestJS + PostgreSQL        | REST + JWT + Socket.IO        | 3000 | Authoritative matches in progress         |
+| `nestjs/`      | NestJS + PostgreSQL        | REST + JWT + Socket.IO        | 3000 | Partial gameplay parity; opt-in in Godot |
 | `spring-boot/` | Spring Boot STOMP          | WebSockets/STOMP              | 8080 | Scaffold only                           |
 
 The `dotnet/` server exposes JWT-authenticated REST endpoints over PostgreSQL
@@ -52,16 +52,17 @@ supported catalog cards. Ranked results update
 ELO and win/loss totals only when both authenticated players use decks they
 own. Practice matches can host a server-side standard AI that charges mana,
 summons creatures, attacks, and ends turns. Human rematches restart an AI match
-on the human's request. Horizontal multi-instance room coordination is not
-implemented yet; NestJS now holds a PostgreSQL advisory lease while serving
-matches, and refuses startup if another match-serving instance already holds
-that database. Godot now offers an explicit NestJS Socket.IO option in the
-network lobby; .NET SignalR remains selected by default. Viewer-state
-annotations and action payloads are mapped for both transports, but full Godot
-Practice vs AI arena entry and a mana action have been exercised through a
-separate Godot runtime against an isolated NestJS stack. C# client-level private
-shield-peek acknowledgement is verified, but human host/join, reconnect/rematch,
-and visual private-result acceptance against NestJS are still pending.
+on the human's request. Match rooms remain process-local, so NestJS acquires a
+PostgreSQL advisory lease and refuses startup if another match-serving process
+already holds the lock for that database. This startup guard is not horizontal
+room coordination or active-active scaling, and depends on the lock-holding
+database session remaining alive. Godot offers an explicit
+NestJS Socket.IO option in the network lobby; .NET SignalR remains selected by
+default. Viewer-state annotations and action payloads are mapped for both
+transports. A separate Godot runtime selected NestJS, entered Practice vs AI,
+and completed a mana action against an isolated stack. C# client-level private
+shield-peek acknowledgement is also verified; human host/join, reconnect/rematch,
+and visual private-result acceptance against NestJS remain pending.
 
 The TypeScript engine currently covers core turn flow, mana, summoning, spells,
 direct attacks, blockers, battles, basic shield triggers, targeted creature
@@ -75,18 +76,16 @@ replacements, and versioned game snapshot/restore for the implemented rules.
 Viewer-relative state serialization redacts opponent hand and shield contents.
 Cards with other unported effects are rejected. Spring Boot remains a scaffold.
 
-## NestJS parity status
+## NestJS parity and acceptance status
 
-NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
-persistence and REST foundation, core combat rules, versioned game
-snapshot/restore, viewer-relative state serialization, authoritative human
-matches, ranked results, rematches, and basic server-side AI over Socket.IO are
-in place. Godot has a separately selectable Socket.IO transport and aligned
-viewer-state serialization for NestJS, while .NET SignalR remains the default.
-The remaining work is to complete card-effect and action parity, improve AI
-behavior, coordinate matches across multiple server instances, and complete
-Godot end-to-end transport acceptance. .NET remains available until parity
-testing is complete.
+NestJS is developed as an independent backend, not a proxy to .NET. REST and
+persistence, versioned game snapshot/restore, viewer-relative state
+serialization, authoritative human matches, ranked results, rematches, basic
+server-side AI, and a selectable Godot Socket.IO transport are implemented.
+Rules and card-effect coverage remain partial; unsupported effects are rejected
+fail-closed. Godot acceptance is partial as described above, and horizontal
+room coordination is not implemented. .NET remains the default until parity and
+all required acceptance checks are complete.
 
 NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`
 volume. The existing .NET database and `backends_pgdata` volume remain
@@ -94,9 +93,11 @@ untouched. Data copy is an explicit operation, not an automatic startup action;
 the importer reads .NET within a read-only transaction and refuses a target
 that contains application data (it may replace a seeded card catalog only).
 
-Parity is not complete until API tests and game scenarios cover hidden
-information, legal actions, vs-AI and human matches, reconnect, rematch,
-snapshots, result idempotency, and ELO behavior.
+See `PARITY_CHECKLIST.md` for the action inventory, verification status, and
+remaining acceptance gates. Automated NestJS tests cover implemented rules,
+hidden-information redaction, lifecycle/recovery, snapshots, and result
+handling. The separate two-process acceptance check covers the startup lease;
+the Godot UI checks listed there remain open.
 
 ## Containerization
 

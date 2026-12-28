@@ -1,6 +1,32 @@
-# Backend scale-out (SignalR + match state)
+# Backend scale-out and match-instance safety
+
+This document covers two independent backends. Their safeguards are not
+interchangeable: the .NET Redis backplane distributes SignalR messages, while
+the NestJS PostgreSQL advisory lease prevents multiple NestJS processes from
+serving process-local match rooms against the same database.
+
+## NestJS match-instance safety
+
+NestJS keeps authoritative match rooms and socket ownership in process memory.
+At startup it acquires a session-scoped PostgreSQL advisory lock before seeding
+the catalog or opening its HTTP/Socket.IO listener. The dedicated database
+connection holds the lease for the process lifetime; graceful shutdown releases
+it, and PostgreSQL releases it if the process or connection dies. If another
+NestJS process already holds the lease for that database, startup fails closed.
+
+This is a startup guard, **not** horizontal room coordination: do not run
+multiple match-serving NestJS replicas against the same database behind a load
+balancer. A successor can acquire the lease after the owner exits, but this does
+not synchronize live in-memory rooms or provide active-active failover. Because
+PostgreSQL releases a session lock if its connection dies, this mechanism is not
+a fencing guarantee for a network-partition scenario; deployments needing that
+failure model require additional lease monitoring/fencing. An isolated
+two-replica check verified refusal of the second process and lease acquisition
+by a successor after shutdown.
 
 ## Current topology
+
+### .NET / SignalR
 
 - REST is stateless: any replica can serve any request.
 - Each active SignalR `MatchRoom` (and its authoritative `DuelGame`) is held in
