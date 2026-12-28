@@ -147,8 +147,11 @@ internal static class Program
 
             var hostDeckId = await CreateDeckAsync(http, "E2E Host", HostDeck);
             var joinerUser = "e2e_join_" + Guid.NewGuid().ToString("N")[..10];
-            await RegisterAsync(http, joinerUser);
-            var joinerToken = await LoginAsync(http, joinerUser);
+            // Registration returns a bearer token. Reuse it for the other
+            // scenario accounts so this end-to-end run stays within the shared
+            // per-IP login/register rate limit; the initial host still exercises
+            // the login endpoint explicitly.
+            var joinerToken = await RegisterAsync(http, joinerUser);
             var joinerHttp = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
             joinerHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", joinerToken);
             var joinerDeckId = await CreateDeckAsync(joinerHttp, "E2E Joiner", JoinerDeck);
@@ -409,10 +412,8 @@ internal static class Program
         var hostUser = "e2e_sur_h_" + Guid.NewGuid().ToString("N")[..8];
         var joinerUser = "e2e_sur_j_" + Guid.NewGuid().ToString("N")[..8];
         Info($"registering surrender users {hostUser} and {joinerUser}");
-        await RegisterAsync(http, hostUser);
-        await RegisterAsync(http, joinerUser);
-        var hostToken = await LoginAsync(http, hostUser);
-        var joinerToken = await LoginAsync(http, joinerUser);
+        var hostToken = await RegisterAsync(http, hostUser);
+        var joinerToken = await RegisterAsync(http, joinerUser);
         var hostAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
         hostAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
         var joinerAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
@@ -494,8 +495,7 @@ internal static class Program
     {
         var user = "e2e_ai_" + Guid.NewGuid().ToString("N")[..10];
         Info($"registering vs-AI user {user}");
-        await RegisterAsync(http, user);
-        var token = await LoginAsync(http, user);
+        var token = await RegisterAsync(http, user);
         var auth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
         auth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var deckId = await CreateDeckAsync(auth, "E2E VS AI", JoinerDeck);
@@ -724,10 +724,8 @@ internal static class Program
         var hostUser = "e2e_rec_h_" + Guid.NewGuid().ToString("N")[..8];
         var joinerUser = "e2e_rec_j_" + Guid.NewGuid().ToString("N")[..8];
         Info($"registering reconnect users {hostUser} and {joinerUser}");
-        await RegisterAsync(http, hostUser);
-        await RegisterAsync(http, joinerUser);
-        var hostToken = await LoginAsync(http, hostUser);
-        var joinerToken = await LoginAsync(http, joinerUser);
+        var hostToken = await RegisterAsync(http, hostUser);
+        var joinerToken = await RegisterAsync(http, joinerUser);
         var auth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
         auth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
         var joinerAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
@@ -834,10 +832,8 @@ internal static class Program
         var hostUser = "e2e_restart_h_" + Guid.NewGuid().ToString("N")[..8];
         var joinerUser = "e2e_restart_j_" + Guid.NewGuid().ToString("N")[..8];
         Info($"registering process-restart users {hostUser} and {joinerUser}");
-        await RegisterAsync(http, hostUser);
-        await RegisterAsync(http, joinerUser);
-        var hostToken = await LoginAsync(http, hostUser);
-        var joinerToken = await LoginAsync(http, joinerUser);
+        var hostToken = await RegisterAsync(http, hostUser);
+        var joinerToken = await RegisterAsync(http, joinerUser);
         var hostAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
         hostAuth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
         var joinerAuth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
@@ -1198,8 +1194,7 @@ internal static class Program
     {
         var user = "e2e_rem_" + Guid.NewGuid().ToString("N")[..10];
         Info($"registering rematch user {user}");
-        await RegisterAsync(http, user);
-        var token = await LoginAsync(http, user);
+        var token = await RegisterAsync(http, user);
         var auth = new HttpClient { BaseAddress = new Uri(BaseUrl), Timeout = TimeSpan.FromSeconds(20) };
         auth.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var deckId = await CreateDeckAsync(auth, "E2E Rematch", JoinerDeck);
@@ -1800,11 +1795,15 @@ internal static class Program
         return "E2E" + Guid.NewGuid().ToString("N")[..12] + "b#A1";
     }
 
-    private static async Task RegisterAsync(HttpClient http, string user)
+    private static async Task<string> RegisterAsync(HttpClient http, string user)
     {
         var body = Json(new { username = user, email = user + "@e2e.local", password = E2ePassword, nickname = user });
         var resp = await http.PostAsync("/api/auth/register", body);
-        if (!resp.IsSuccessStatusCode) throw new InvalidOperationException($"register {resp.StatusCode}: {await resp.Content.ReadAsStringAsync()}");
+        var txt = await resp.Content.ReadAsStringAsync();
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"register {resp.StatusCode}: {txt}");
+        using var doc = JsonDocument.Parse(txt);
+        return doc.RootElement.GetProperty("token").GetString()!;
     }
 
     private static async Task<string> LoginAsync(HttpClient http, string user)
