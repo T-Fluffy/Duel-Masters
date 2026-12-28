@@ -1,5 +1,5 @@
 import type { DuelGameSnapshot } from '../game/snapshot';
-import type { DuelSide, PendingBlockState } from '../game/game-state';
+import type { DuelSide, MatchCardState, PendingBlockState } from '../game/game-state';
 
 export const matchSnapshotVersion = 2;
 
@@ -9,6 +9,7 @@ export interface MatchSnapshot {
   roundId: string;
   roundNumber: number;
   processedActionKeys: string[];
+  processedActionResults?: [string, { kind: 'ShieldPeek'; card: MatchCardState }][];
   pendingBlock: PendingBlockState | null;
   rematchRequestedSides: DuelSide[];
 }

@@ -15,7 +15,13 @@ import { parseCardRulesData } from '../game/card-rules';
 import { DuelGame } from '../game/duel-game';
 import { RuleViolationError } from '../game/rule-violation';
 import { SnapshotRandom } from '../game/snapshot-random';
-import { createDuelGameState, DuelSide, DuelGameState, PendingBlockState } from '../game/game-state';
+import {
+  createDuelGameState,
+  DuelSide,
+  DuelGameState,
+  MatchCardState,
+  PendingBlockState,
+} from '../game/game-state';
 import { applyEloRating } from './elo-rating';
 import { matchSnapshotVersion, MatchSnapshot } from './match-snapshot';
 
@@ -86,6 +92,7 @@ interface MatchRoom {
   pendingBlock: PendingBlockState | null;
   rematchRequestedSides: Set<DuelSide>;
   processedActionKeys: Set<string>;
+  processedActionResults: Map<string, MatchPrivateActionResult>;
   restoredFromDatabase: boolean;
   persistenceFaulted: boolean;
 }
@@ -100,6 +107,16 @@ export interface MatchInfo {
 export interface MatchStateDelivery {
   connectionId: string;
   state: DuelGameState;
+}
+
+export interface MatchPrivateActionResult {
+  kind: 'ShieldPeek';
+  card: MatchCardState;
+}
+
+export interface MatchActionResponse {
+  deliveries: MatchStateDelivery[];
+  privateResult?: MatchPrivateActionResult;
 }
 
 export interface MatchActionInput {
@@ -196,6 +213,7 @@ export class MatchService {
         pendingBlock: null,
         rematchRequestedSides: new Set(),
         processedActionKeys: new Set(),
+        processedActionResults: new Map(),
         restoredFromDatabase: false,
         persistenceFaulted: false,
       };
@@ -441,6 +459,7 @@ export class MatchService {
       room.pendingBlock = null;
       room.rematchRequestedSides.clear();
       room.processedActionKeys.clear();
+      room.processedActionResults.clear();
       try {
         await this.persistNextRound(room);
       } catch (error) {
@@ -471,6 +490,16 @@ export class MatchService {
           continue;
         }
         break;
+      }
+      if (game.scryWindowActive) {
+        if (game.scryOwnerPlayer !== game.player2) {
+          break;
+        }
+        game.submitScryOrder(
+          game.player2,
+          game.scryCardsInWindow.map((_, index) => index),
+        );
+        continue;
       }
       if (room.pendingBlock !== null) {
         if (game.opponent !== game.player2) {
@@ -565,6 +594,13 @@ export class MatchService {
     connectionId: string,
     input: MatchActionInput,
   ): Promise<MatchStateDelivery[]> {
+    return (await this.performActionWithResult(connectionId, input)).deliveries;
+  }
+
+  async performActionWithResult(
+    connectionId: string,
+    input: MatchActionInput,
+  ): Promise<MatchActionResponse> {
     if (input === null || typeof input !== 'object' || typeof input.type !== 'string') {
       throw new BadRequestException('An action type is required.');
     }
@@ -585,13 +621,26 @@ export class MatchService {
       }
       const actionKey = this.actionKey(assignment.side, input.actionId);
       if (actionKey !== null && room.processedActionKeys.has(actionKey)) {
-        return this.stateDeliveries(room);
+        const privateResult = room.processedActionResults.get(actionKey);
+        return {
+          deliveries: this.stateDeliveries(room),
+          ...(privateResult === undefined
+            ? {}
+            : { privateResult: this.copyPrivateActionResult(privateResult) }),
+        };
       }
       const previous = this.createSnapshot(room);
+      let privateResult: MatchPrivateActionResult | undefined;
       try {
-        this.applyAction(room, assignment.side, input);
+        privateResult = this.applyAction(room, assignment.side, input);
         if (actionKey !== null) {
           room.processedActionKeys.add(actionKey);
+          if (privateResult !== undefined) {
+            room.processedActionResults.set(
+              actionKey,
+              this.copyPrivateActionResult(privateResult),
+            );
+          }
         }
       } catch (error) {
         this.restoreRoomState(room, previous);
@@ -622,11 +671,18 @@ export class MatchService {
         );
       }
       await this.driveBotAfterAction(room);
-      return this.stateDeliveries(room);
+      return {
+        deliveries: this.stateDeliveries(room),
+        ...(privateResult === undefined ? {} : { privateResult }),
+      };
     });
   }
 
-  private applyAction(room: MatchRoom, side: DuelSide, input: MatchActionInput): void {
+  private applyAction(
+    room: MatchRoom,
+    side: DuelSide,
+    input: MatchActionInput,
+  ): MatchPrivateActionResult | undefined {
     const game = room.game!;
     const player = this.playerForSide(game, side);
     if (input.type === 'Surrender') {
@@ -649,17 +705,30 @@ export class MatchService {
     if (room.pendingBlock !== null) {
       throw new ConflictException('Resolve the pending block decision before taking another action.');
     }
-    if (input.type === 'PlayShieldTrigger' || input.type === 'DeclineShieldTriggers') {
+    if (
+      input.type === 'PlayShieldTrigger'
+      || input.type === 'PlayShieldTriggerTargeted'
+      || input.type === 'DeclineShieldTriggers'
+    ) {
       if (game.shieldTriggerOwnerPlayer !== player) {
         throw new ForbiddenException('Only the Shield Trigger owner may resolve this window.');
       }
       if (input.type === 'DeclineShieldTriggers') {
         game.declineShieldTriggers();
+      } else if (input.type === 'PlayShieldTriggerTargeted') {
+        const handIndex = this.parseIndex(input.handIndex, 'handIndex');
+        game.playShieldTrigger(handIndex, this.parseRequiredTarget(game, input));
       } else {
         const handIndex = this.parseIndex(input.handIndex, 'handIndex');
         game.playShieldTrigger(handIndex, this.parseTarget(game, input));
       }
       return;
+    }
+
+    if (game.scryWindowActive
+      && input.type !== 'SubmitScryOrder'
+      && input.type !== 'Surrender') {
+      throw new ConflictException('Submit the pending scry order before taking another action.');
     }
 
     this.requireActiveSide(game, side);
@@ -673,10 +742,70 @@ export class MatchService {
       case 'PlayMana':
         game.playManaToManaZone(this.parseIndex(input.handIndex, 'handIndex'));
         return;
+      case 'ActivateTapAbility':
+        game.activateTapAbility(this.parseIndex(input.creatureIndex, 'creatureIndex'));
+        return;
+      case 'ActivateTapAbilityTargeted':
+        game.activateTapAbility(
+          this.parseIndex(input.creatureIndex, 'creatureIndex'),
+          [this.parseRequiredTarget(game, input)],
+        );
+        return;
+      case 'ActivateTapAbilityRace':
+        game.activateTapAbility(
+          this.parseIndex(input.creatureIndex, 'creatureIndex'),
+          [],
+          this.parseRace(input.race),
+        );
+        return;
+      case 'ActivateTapAbilityShield': {
+        const shieldIndex = this.parseIndex(input.shieldIndex, 'shieldIndex');
+        const shield = game.activateTapAbilityShield(
+          this.parseIndex(input.creatureIndex, 'creatureIndex'),
+          shieldIndex,
+        );
+        return {
+          kind: 'ShieldPeek',
+          card: this.cardStateFromCard(shield, `Shield:${shieldIndex}`),
+        };
+      }
+      case 'ActivateTapAbilityScry':
+        game.activateTapAbilityScry(this.parseIndex(input.creatureIndex, 'creatureIndex'));
+        return;
+      case 'SubmitScryOrder':
+        game.submitScryOrder(player, this.parseScryOrder(input.orderedScryIds));
+        return;
+      case 'ActivateCrewAbility':
+        game.activateCrewAbility(
+          this.parseIndex(input.abilityIndex, 'abilityIndex'),
+          this.parseIndex(input.payerIndex, 'payerIndex'),
+        );
+        return;
+      case 'ActivateCrewAbilityTargeted':
+        game.activateCrewAbility(
+          this.parseIndex(input.abilityIndex, 'abilityIndex'),
+          this.parseIndex(input.payerIndex, 'payerIndex'),
+          [this.parseRequiredTarget(game, input)],
+        );
+        return;
+      case 'ActivateCrewAbilityRace':
+        game.activateCrewAbility(
+          this.parseIndex(input.abilityIndex, 'abilityIndex'),
+          this.parseIndex(input.payerIndex, 'payerIndex'),
+          [],
+          this.parseRace(input.race),
+        );
+        return;
       case 'SummonCreature':
         game.summonCreature(
           this.parseIndex(input.handIndex, 'handIndex'),
           this.parseTarget(game, input),
+        );
+        return;
+      case 'SummonCreatureTargeted':
+        game.summonCreature(
+          this.parseIndex(input.handIndex, 'handIndex'),
+          this.parseRequiredTarget(game, input),
         );
         return;
       case 'EvolveCreature':
@@ -691,6 +820,12 @@ export class MatchService {
         game.castSpell(
           this.parseIndex(input.handIndex, 'handIndex'),
           this.parseTargets(game, input),
+        );
+        return;
+      case 'CastSpellTargeted':
+        game.castSpell(
+          this.parseIndex(input.handIndex, 'handIndex'),
+          [this.parseRequiredTarget(game, input)],
         );
         return;
       case 'AttackPlayer': {
@@ -720,6 +855,21 @@ export class MatchService {
         game.acceptAttackSearchToHand();
         return;
       case 'AttackDecisionAcceptDestroy':
+        game.acceptAttackDestroy(
+          this.parseTargetPlayer(game, input),
+          this.parseIndex(input.targetIndex, 'targetIndex'),
+        );
+        return;
+      case 'AttackDecisionAccept':
+        if (game.pendingAttackDecision === 'LookAtShields') {
+          game.acceptAttackLookAtShields(this.parseIndices(input.shieldIndices, 'shieldIndices'));
+        } else if (game.pendingAttackDecision === 'SearchToHand') {
+          game.acceptAttackSearchToHand();
+        } else {
+          throw new RuleViolationError('There is no pending attack-decision choice.');
+        }
+        return;
+      case 'AttackDecisionAcceptTargeted':
         game.acceptAttackDestroy(
           this.parseTargetPlayer(game, input),
           this.parseIndex(input.targetIndex, 'targetIndex'),
@@ -963,6 +1113,8 @@ export class MatchService {
       roundId: room.roundId,
       roundNumber: room.roundNumber,
       processedActionKeys: [...room.processedActionKeys],
+      processedActionResults: [...room.processedActionResults]
+        .map(([key, result]) => [key, this.copyPrivateActionResult(result)] as [string, MatchPrivateActionResult]),
       pendingBlock: room.pendingBlock === null ? null : { ...room.pendingBlock },
       rematchRequestedSides: [...room.rematchRequestedSides],
     };
@@ -975,6 +1127,10 @@ export class MatchService {
     room.pendingBlock = snapshot.pendingBlock;
     room.rematchRequestedSides = new Set(snapshot.rematchRequestedSides);
     room.processedActionKeys = new Set(snapshot.processedActionKeys);
+    room.processedActionResults = new Map(
+      (snapshot.processedActionResults ?? [])
+        .map(([key, result]) => [key, this.copyPrivateActionResult(result)]),
+    );
   }
 
   private decksForRematch(game: DuelGame): [Card[], Card[]] {
@@ -1066,6 +1222,10 @@ export class MatchService {
       pendingBlock: snapshot?.pendingBlock ?? null,
       rematchRequestedSides: new Set(snapshot?.rematchRequestedSides ?? []),
       processedActionKeys: new Set(snapshot?.processedActionKeys ?? []),
+      processedActionResults: new Map(
+        (snapshot?.processedActionResults ?? [])
+          .map(([key, result]) => [key, this.copyPrivateActionResult(result)]),
+      ),
       restoredFromDatabase: true,
       persistenceFaulted: false,
     };
@@ -1091,6 +1251,7 @@ export class MatchService {
     const snapshot = parsed as Partial<MatchSnapshot>;
     const isLegacyVersion = snapshot.version === 1;
     const rematchRequestedSides = isLegacyVersion ? [] : snapshot.rematchRequestedSides;
+    const processedActionResults = snapshot.processedActionResults ?? [];
     if ((!isLegacyVersion && snapshot.version !== matchSnapshotVersion)
       || typeof snapshot.roundId !== 'string'
       || !uuidPattern.test(snapshot.roundId)
@@ -1101,6 +1262,15 @@ export class MatchService {
       || !snapshot.processedActionKeys.every((key) =>
         typeof key === 'string' && key.length > 8 && key.length <= 72
         && (key.startsWith('Player1:') || key.startsWith('Player2:')))
+      || !Array.isArray(processedActionResults)
+      || processedActionResults.length > 4096
+      || new Set(processedActionResults.map((entry) => Array.isArray(entry) ? entry[0] : null)).size
+        !== processedActionResults.length
+      || !processedActionResults.every((entry) =>
+        Array.isArray(entry)
+        && typeof entry[0] === 'string'
+        && snapshot.processedActionKeys?.includes(entry[0]) === true
+        && this.isPrivateActionResult(entry[1]))
       || !Array.isArray(rematchRequestedSides)
       || rematchRequestedSides.length > 2
       || new Set(rematchRequestedSides).size !== rematchRequestedSides.length
@@ -1120,7 +1290,34 @@ export class MatchService {
       ...snapshot,
       version: matchSnapshotVersion,
       rematchRequestedSides,
+      processedActionResults,
     } as MatchSnapshot;
+  }
+
+  private isPrivateActionResult(value: unknown): value is MatchPrivateActionResult {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return false;
+    }
+    const result = value as Partial<MatchPrivateActionResult>;
+    const card = result.card;
+    return result.kind === 'ShieldPeek'
+      && typeof card === 'object'
+      && card !== null
+      && !Array.isArray(card)
+      && typeof card.instanceId === 'string'
+      && /^Shield:(0|[1-9]\d*)$/.test(card.instanceId)
+      && typeof card.cardId === 'string'
+      && typeof card.name === 'string'
+      && typeof card.civilization === 'string'
+      && typeof card.cardType === 'string'
+      && Number.isInteger(card.manaCost)
+      && Number.isInteger(card.power)
+      && typeof card.race === 'string'
+      && Array.isArray(card.keywords)
+      && card.keywords.every((keyword) => typeof keyword === 'string')
+      && typeof card.isTapped === 'boolean'
+      && typeof card.isSummoningSick === 'boolean'
+      && card.countOnly === false;
   }
 
   private stateDeliveries(room: MatchRoom): MatchStateDelivery[] {
@@ -1195,6 +1392,17 @@ export class MatchService {
       owner: this.parseTargetPlayer(game, input),
       index: this.parseIndex(input.targetIndex, 'targetIndex'),
     };
+  }
+
+  private parseRequiredTarget(
+    game: DuelGame,
+    input: Record<string, unknown>,
+  ): { owner: Player; index: number } {
+    const target = this.parseTarget(game, input);
+    if (target === undefined) {
+      throw new BadRequestException('targetSide and targetIndex are required for this action.');
+    }
+    return target;
   }
 
   private parseTargets(
@@ -1294,6 +1502,71 @@ export class MatchService {
       return value;
     }
     throw new BadRequestException('yourSide must be Player1 or Player2.');
+  }
+
+  private parseRace(value: unknown): string {
+    if (typeof value !== 'string' || value.trim().length === 0 || value.length > 80) {
+      throw new BadRequestException('race must be a non-empty string of at most 80 characters.');
+    }
+    return value.trim();
+  }
+
+  private cardStateFromCard(card: Card, instanceId: string): MatchCardState {
+    return {
+      instanceId,
+      cardId: card.id,
+      name: card.name,
+      civilization: card.civilization,
+      cardType: card.cardType,
+      manaCost: card.manaCost,
+      power: card.power,
+      race: card.race,
+      keywords: [...card.keywords].sort(),
+      crewCivilization: card.crewCivilization ?? '',
+      hasCrew: false,
+      crewPayerIndices: [],
+      attackDecisionPending: false,
+      attackDecisionKind: null,
+      attackDecisionShieldCount: 0,
+      attackDecisionValue: 0,
+      isEvolution: card.isEvolution,
+      evolutionOf: card.evolutionOf,
+      hasTapAbility: false,
+      canUseTapAbility: false,
+      tapAbilityTargets: null,
+      tapAbilityRaces: null,
+      tapDecisionKind: null,
+      isTapped: false,
+      isSummoningSick: false,
+      countOnly: false,
+    };
+  }
+
+  private copyPrivateActionResult(result: MatchPrivateActionResult): MatchPrivateActionResult {
+    return {
+      kind: 'ShieldPeek',
+      card: { ...result.card, keywords: [...result.card.keywords] },
+    };
+  }
+
+  private parseScryOrder(value: unknown): number[] {
+    if (!Array.isArray(value) || value.length > 40) {
+      throw new BadRequestException('orderedScryIds must be an array of at most 40 scry tokens.');
+    }
+    return value.map((token) => {
+      if (typeof token !== 'string' || token.length > 16) {
+        throw new BadRequestException('Each scry token must identify a card in the pending window.');
+      }
+      const match = /^Scry:(0|[1-9]\d*)$/.exec(token);
+      if (match === null) {
+        throw new BadRequestException('Each scry token must identify a card in the pending window.');
+      }
+      const index = Number(match[1]);
+      if (!Number.isSafeInteger(index)) {
+        throw new BadRequestException('Each scry token must identify a card in the pending window.');
+      }
+      return index;
+    });
   }
 
   private generateCode(): string {

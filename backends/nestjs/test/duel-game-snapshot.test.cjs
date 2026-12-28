@@ -71,6 +71,16 @@ test('snapshot JSON round-trip preserves card instances, zones, and temporary st
   assert.deepEqual(restored.captureSnapshot(), snapshot);
 });
 
+test('snapshot restore defaults missing deferred effects to an empty list', () => {
+  const { game } = mainGame();
+  const snapshot = JSON.parse(JSON.stringify(game.captureSnapshot()));
+  delete snapshot.pendingTurnEffects;
+
+  const restored = DuelGame.restoreSnapshot(snapshot);
+
+  assert.deepEqual(restored.captureSnapshot().pendingTurnEffects, []);
+});
+
 test('snapshot restores an attack decision and its suspended attack continuation', () => {
   const { game, player1, player2 } = mainGame();
   putCreature(player1, card('Shield Looker', {
@@ -94,6 +104,21 @@ test('snapshot restores an attack decision and its suspended attack continuation
   assert.equal(restored.attackDecisionWindowActive, false);
   assert.equal(restored.player2.shieldCount, player2.shieldCount - 1);
   assert.equal(restored.hasCreatureAttackedThisTurn, true);
+});
+
+test('snapshot restore rejects an invalid deferred tap effect', () => {
+  const { game } = mainGame();
+  const snapshot = JSON.parse(JSON.stringify(game.captureSnapshot()));
+  snapshot.pendingTurnEffects = [{
+    kind: 'UntapCivilization',
+    ownerIndex: 2,
+    civilization: 'Light',
+  }];
+
+  assert.throws(
+    () => DuelGame.restoreSnapshot(snapshot),
+    /invalid pending turn effect/,
+  );
 });
 
 test('snapshot restores the pending Shield Trigger window', () => {

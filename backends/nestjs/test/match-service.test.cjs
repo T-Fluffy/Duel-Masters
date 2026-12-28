@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MatchService } = require('../dist/matches/match-service.js');
+const { Card, CardInstance } = require('../dist/game/model.js');
 
 const hostId = 'c0d26c34-a706-44fe-9d0d-c70d57a41cbc';
 const joinerId = 'b582476e-72c2-42f3-a96b-34e54d92172a';
@@ -320,6 +321,143 @@ test('hostMatch starts a vs-AI match and drives the bot turn', async () => {
     { matchCode: host.matchCode, yourSide: 'Player1' },
   );
   assert.equal(state.deliveries[0].state.activeSide, 'Player1');
+});
+
+test('targeted summon and spell actions require an explicit target', async () => {
+  const service = new MatchService(createDatabase());
+  service.markConnected('socket-host');
+  const host = await service.hostMatch('socket-host', hostId, {
+    yourName: 'Host',
+    vsAi: true,
+  });
+  await service.performAction('socket-host', { type: 'StartTurn' });
+  await service.performAction('socket-host', { type: 'Draw' });
+
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'SummonCreatureTargeted',
+      handIndex: 0,
+    }),
+    /targetSide and targetIndex are required/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'CastSpellTargeted',
+      handIndex: 0,
+    }),
+    /targetSide and targetIndex are required/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'ActivateTapAbilityTargeted',
+      creatureIndex: 0,
+    }),
+    /targetSide and targetIndex are required/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'ActivateTapAbilityScry',
+      creatureIndex: 0,
+    }),
+    /creature index is out of range/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'SubmitScryOrder',
+      orderedScryIds: ['not-a-scry-token'],
+    }),
+    /Each scry token must identify a card/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'AttackDecisionAccept',
+      shieldIndices: [],
+    }),
+    /There is no pending attack-decision choice/,
+  );
+  await assert.rejects(
+    () => service.performAction('socket-host', {
+      type: 'AttackDecisionAcceptTargeted',
+      targetSide: 'Player2',
+      targetIndex: 0,
+    }),
+    /pending attack choice is not a destroy choice/,
+  );
+
+  const state = await service.rejoinMatch('socket-host', hostId, {
+    matchCode: host.matchCode,
+    yourSide: 'Player1',
+  });
+  assert.equal(state.deliveries[0].state.phase, 'Main');
+  assert.equal(state.deliveries[0].state.players[0].hand.length, 6);
+});
+
+test('shield-peek result is caller-only and idempotent across restart', async () => {
+  const database = createDatabase();
+  const service = new MatchService(database);
+  service.markConnected('socket-host');
+  const host = await service.hostMatch('socket-host', hostId, {
+    yourName: 'Host',
+    vsAi: true,
+  });
+  await service.performAction('socket-host', { type: 'StartTurn' });
+  await service.performAction('socket-host', { type: 'Draw' });
+
+  const room = service.rooms.get(host.matchCode);
+  const game = room.game;
+  const shield = new Card({
+    id: 'PRIVATE-SHIELD',
+    name: 'Private Shield',
+    civilization: 'Water',
+    cardType: 'Creature',
+    manaCost: 2,
+    power: 2000,
+  });
+  game.player1.shields[0] = shield;
+  const ability = new Card({
+    id: 'SHIELD-LOOKER',
+    name: 'Shield Looker',
+    civilization: 'Light',
+    cardType: 'Creature',
+    manaCost: 2,
+    power: 2000,
+    tapAbilities: [{
+      id: 'Tap_ChooseShieldLook',
+      target: 'None',
+      value: 0,
+      data: '',
+    }],
+  });
+  const abilityInstance = new CardInstance(ability, game.player1);
+  abilityInstance.zone = 'BattleZone';
+  game.player1.battleZone.push(abilityInstance);
+
+  const input = {
+    type: 'ActivateTapAbilityShield',
+    creatureIndex: 0,
+    shieldIndex: 0,
+    actionId: 'peek-shield-1',
+  };
+  const first = await service.performActionWithResult('socket-host', input);
+  assert.equal(first.privateResult.kind, 'ShieldPeek');
+  assert.equal(first.privateResult.card.name, 'Private Shield');
+  assert.equal(first.privateResult.card.instanceId, 'Shield:0');
+  assert.equal(JSON.stringify(first.deliveries).includes('Private Shield'), false);
+
+  const revisionAfterPeek = database.records.get(host.matchCode).snapshotRevision;
+  service.disconnect('socket-host');
+  const restartedService = new MatchService(database);
+  restartedService.markConnected('socket-host-reconnected');
+  await restartedService.rejoinMatch('socket-host-reconnected', hostId, {
+    matchCode: host.matchCode,
+    yourSide: 'Player1',
+  });
+  const retried = await restartedService.performActionWithResult(
+    'socket-host-reconnected',
+    input,
+  );
+  assert.equal(retried.privateResult.card.name, 'Private Shield');
+  assert.equal(database.records.get(host.matchCode).snapshotRevision, revisionAfterPeek);
 });
 
 test('one connection cannot claim multiple seats through concurrent host requests', async () => {

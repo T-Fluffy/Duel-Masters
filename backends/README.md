@@ -44,15 +44,24 @@ support persistent human matches, authenticated seat recovery after a server
 restart, idempotent action retries, and state broadcasts after successful
 database checkpoints. Rematches start after both human players request one and
 reuse the original deck compositions, including after server recovery.
-`Action` currently exposes core turn flow, mana, summon/cast, attacks and
-blocking, shield triggers, attack choices, and surrender. Saved decks are
-ownership-checked and validated; players without a selected deck get a
-40-card basic deck built from supported catalog cards. Ranked results update
+`Action` exposes core turn flow, mana, summon/cast/evolution, attacks and
+blocking, shield triggers, tap and Crew abilities, private shield/scry choices,
+attack decisions, and surrender. Saved decks are ownership-checked and
+validated; players without a selected deck get a 40-card basic deck built from
+supported catalog cards. Ranked results update
 ELO and win/loss totals only when both authenticated players use decks they
 own. Practice matches can host a server-side standard AI that charges mana,
 summons creatures, attacks, and ends turns. Human rematches restart an AI match
-on the human's request. Horizontal multi-instance room coordination and the
-Godot Socket.IO transport are not implemented yet.
+on the human's request. Horizontal multi-instance room coordination is not
+implemented yet; NestJS now holds a PostgreSQL advisory lease while serving
+matches, and refuses startup if another match-serving instance already holds
+that database. Godot now offers an explicit NestJS Socket.IO option in the
+network lobby; .NET SignalR remains selected by default. Viewer-state
+annotations and action payloads are mapped for both transports, but full Godot
+Practice vs AI arena entry and a mana action have been exercised through a
+separate Godot runtime against an isolated NestJS stack. C# client-level private
+shield-peek acknowledgement is verified, but human host/join, reconnect/rematch,
+and visual private-result acceptance against NestJS are still pending.
 
 The TypeScript engine currently covers core turn flow, mana, summoning, spells,
 direct attacks, blockers, battles, basic shield triggers, targeted creature
@@ -72,9 +81,11 @@ NestJS is developed as a separate backend, not a proxy to .NET. Its REST and
 persistence and REST foundation, core combat rules, versioned game
 snapshot/restore, viewer-relative state serialization, authoritative human
 matches, ranked results, rematches, and basic server-side AI over Socket.IO are
-in place. The remaining work is to complete card-effect and action parity,
-improve AI behavior, coordinate matches across multiple server instances, and
-integrate a selectable transport with Godot. .NET remains available until parity
+in place. Godot has a separately selectable Socket.IO transport and aligned
+viewer-state serialization for NestJS, while .NET SignalR remains the default.
+The remaining work is to complete card-effect and action parity, improve AI
+behavior, coordinate matches across multiple server instances, and complete
+Godot end-to-end transport acceptance. .NET remains available until parity
 testing is complete.
 
 NestJS uses an isolated PostgreSQL database and the named `backends_nest_pgdata`

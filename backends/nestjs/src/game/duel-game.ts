@@ -12,6 +12,7 @@ import type {
   DuelGameSnapshot,
   SnapshotAttackDecision,
   SnapshotInstance,
+  SnapshotPendingTurnEffect,
   SnapshotPlayer,
 } from './snapshot';
 
@@ -88,6 +89,44 @@ const supportedEffectIds = new Set([
   'StaticTurbo_SpeedAttackerAll',
 ]);
 
+const supportedTapAbilityIds = new Set([
+  'Tap_ChargeMana',
+  'Tap_DiscardRandom',
+  'Tap_Draw',
+  'Tap_GrantUnblockableCivEot',
+  'Tap_GrantCanAttackUntappedCivEot',
+  'Tap_GraveToMana',
+  'Tap_HandToMana',
+  'Tap_ManaToGrave',
+  'Tap_OpponentDestroysOwnCreature',
+  'Tap_DeckSearchCreatureToHand',
+  'Tap_DeckSearchDragonSummonEotDestroy',
+  'Tap_ReturnSpellFromManaToHand',
+  'Tap_ReturnCreatureFromManaToHand',
+  'Tap_ReturnManaCardToHand',
+  'Tap_ReturnGraveCreatureToHand',
+  'Tap_UntapOwnCivEot',
+  'Tap_ChooseRaceUntapEot',
+  'Tap_ChooseRaceToHandEot',
+  'Tap_ChooseRaceMustAttackPowerAttackerEot',
+  'Tap_ChooseRaceUnblockableByPowerEot',
+  'Tap_BlockBreaksShieldEot',
+  'Tap_GrantOwnCivPowerDoubleBreakerDestroyEot',
+  'Tap_ChooseRaceGrantSlayerEot',
+  'Tap_AddOwnCreatureToShields',
+  'Tap_BoostPowerEot',
+  'Tap_DestroyBlocker',
+  'Tap_DestroyPowerAtMost',
+  'Tap_GrantDoubleBreakerEot',
+  'Tap_GrantSlayerEot',
+  'Tap_GrantSpeedAttackerEot',
+  'Tap_GrantUnblockableEot',
+  'Tap_ReturnToHand',
+  'Tap_TapOpponentCreature',
+  'Tap_ChooseShieldLook',
+  'Tap_ScryTopCards',
+]);
+
 export interface CreatureTarget {
   owner: Player;
   index: number;
@@ -97,6 +136,13 @@ type AttackContinuation =
   | { kind: 'PlayerAttack'; attacker: CardInstance; blocker?: CardInstance }
   | { kind: 'CreatureAttack'; attacker: CardInstance; target: CardInstance };
 
+type PendingTapTurnEffect =
+  | { kind: 'UntapCivilization'; owner: Player; civilization: string }
+  | { kind: 'UntapRace'; owner: Player; race: string }
+  | { kind: 'ReturnRaceToHand'; owner: Player; race: string }
+  | { kind: 'UnblockableRaceByPower'; owner: Player; race: string; power: number }
+  | { kind: 'BlockBreaksShield'; owner: Player; civilization: string };
+
 export class DuelGame {
   private activeIndex = 0;
   private manaChargedThisTurn = false;
@@ -105,6 +151,12 @@ export class DuelGame {
   private winner: Player | null = null;
   private shieldTriggerOwner: Player | null = null;
   private readonly pendingShieldTriggers: CardInstance[] = [];
+  private readonly pendingTurnEffects: PendingTapTurnEffect[] = [];
+  private readonly pendingDestroyAfterBattle = new Set<CardInstance>();
+  private readonly pendingDestroyAtEndOfTurn = new Set<CardInstance>();
+  private readonly pendingMustAttackRaces = new Set<string>();
+  private scryOwner: Player | null = null;
+  private readonly scryCards: Card[] = [];
   private attackDecision: {
     kind: AttackDecisionKind;
     source: CardInstance;
@@ -213,6 +265,38 @@ export class DuelGame {
 
     const players = [capturePlayer(this.player1), capturePlayer(this.player2)];
     const pendingShieldTriggerIds = this.pendingShieldTriggers.map(addInstance);
+    const pendingTurnEffects: SnapshotPendingTurnEffect[] = this.pendingTurnEffects.map((effect) => {
+      if (effect.kind === 'UntapCivilization') {
+        return {
+          kind: effect.kind,
+          ownerIndex: playerIndex(effect.owner),
+          civilization: effect.civilization,
+        };
+      }
+      if (effect.kind === 'UnblockableRaceByPower') {
+        return {
+          kind: effect.kind,
+          ownerIndex: playerIndex(effect.owner),
+          race: effect.race,
+          power: effect.power,
+        };
+      }
+      if (effect.kind === 'BlockBreaksShield') {
+        return {
+          kind: effect.kind,
+          ownerIndex: playerIndex(effect.owner),
+          civilization: effect.civilization,
+        };
+      }
+      return {
+          kind: effect.kind,
+          ownerIndex: playerIndex(effect.owner),
+          race: effect.race,
+      };
+    });
+    const pendingDestroyAfterBattleIds = [...this.pendingDestroyAfterBattle].map(addInstance);
+    const pendingDestroyAtEndOfTurnIds = [...this.pendingDestroyAtEndOfTurn].map(addInstance);
+    const pendingMustAttackRaces = [...this.pendingMustAttackRaces];
     const attackDecision: SnapshotAttackDecision | null = this.attackDecision === null
       ? null
       : {
@@ -255,6 +339,12 @@ export class DuelGame {
       shieldTriggerOwnerIndex: this.shieldTriggerOwner === null
         ? null
         : playerIndex(this.shieldTriggerOwner),
+      scryOwnerIndex: this.scryOwner === null ? null : playerIndex(this.scryOwner),
+      scryCardKeys: this.scryCards.map(addCard),
+      pendingTurnEffects,
+      pendingDestroyAfterBattleIds,
+      pendingDestroyAtEndOfTurnIds,
+      pendingMustAttackRaces,
       attackDecision,
       attackContinuation,
     };
@@ -271,7 +361,16 @@ export class DuelGame {
       throw new Error('A duel snapshot must contain exactly two players.');
     }
     if (!Array.isArray(snapshot.cards) || !Array.isArray(snapshot.instances)
-      || !Array.isArray(snapshot.pendingShieldTriggerIds)) {
+      || !Array.isArray(snapshot.pendingShieldTriggerIds)
+      || (snapshot.pendingTurnEffects !== undefined
+        && !Array.isArray(snapshot.pendingTurnEffects))
+      || (snapshot.pendingDestroyAfterBattleIds !== undefined
+        && !Array.isArray(snapshot.pendingDestroyAfterBattleIds))
+      || (snapshot.pendingDestroyAtEndOfTurnIds !== undefined
+        && !Array.isArray(snapshot.pendingDestroyAtEndOfTurnIds))
+      || (snapshot.pendingMustAttackRaces !== undefined
+        && !Array.isArray(snapshot.pendingMustAttackRaces))
+      || (snapshot.scryCardKeys !== undefined && !Array.isArray(snapshot.scryCardKeys))) {
       throw new Error('Snapshot cards, instances, and pending triggers must be arrays.');
     }
     for (const player of snapshot.players) {
@@ -360,6 +459,32 @@ export class DuelGame {
       }
       return instance;
     };
+    const pendingDestroyAfterBattleIds = snapshot.pendingDestroyAfterBattleIds ?? [];
+    if (pendingDestroyAfterBattleIds.some((id) => typeof id !== 'string')
+      || new Set(pendingDestroyAfterBattleIds).size !== pendingDestroyAfterBattleIds.length) {
+      throw new Error('Snapshot contains invalid pending destroy-after-battle references.');
+    }
+    for (const id of pendingDestroyAfterBattleIds) {
+      game.pendingDestroyAfterBattle.add(getInstance(id));
+    }
+    const pendingDestroyAtEndOfTurnIds = snapshot.pendingDestroyAtEndOfTurnIds ?? [];
+    if (pendingDestroyAtEndOfTurnIds.some((id) => typeof id !== 'string')
+      || new Set(pendingDestroyAtEndOfTurnIds).size !== pendingDestroyAtEndOfTurnIds.length) {
+      throw new Error('Snapshot contains invalid pending end-of-turn destroy references.');
+    }
+    for (const id of pendingDestroyAtEndOfTurnIds) {
+      game.pendingDestroyAtEndOfTurn.add(getInstance(id));
+    }
+    const pendingMustAttackRaces = snapshot.pendingMustAttackRaces ?? [];
+    if (pendingMustAttackRaces.length > 4096
+      || pendingMustAttackRaces.some((race) => typeof race !== 'string' || race.trim().length === 0)
+      || new Set(pendingMustAttackRaces.map((race) => race.toLowerCase())).size
+        !== pendingMustAttackRaces.length) {
+      throw new Error('Snapshot contains invalid pending must-attack races.');
+    }
+    for (const race of pendingMustAttackRaces) {
+      game.pendingMustAttackRaces.add(race.toLowerCase());
+    }
     for (const state of snapshot.instances) {
       getInstance(state.id).underneath.push(...state.underneathIds.map(getInstance));
     }
@@ -391,9 +516,70 @@ export class DuelGame {
     game.castSpellThisTurn = snapshot.castSpellThisTurn;
     game.winner = snapshot.winnerIndex === null ? null : getPlayer(snapshot.winnerIndex);
     game.pendingShieldTriggers.push(...snapshot.pendingShieldTriggerIds.map(getInstance));
+    for (const effect of snapshot.pendingTurnEffects ?? []) {
+      if (effect === null || typeof effect !== 'object'
+        || ![
+          'UntapCivilization',
+          'UntapRace',
+          'ReturnRaceToHand',
+          'UnblockableRaceByPower',
+          'BlockBreaksShield',
+        ].includes(effect.kind)
+        || (effect.ownerIndex !== 0 && effect.ownerIndex !== 1)
+        || (effect.kind === 'UntapCivilization' || effect.kind === 'BlockBreaksShield'
+          ? typeof effect.civilization !== 'string'
+          : typeof effect.race !== 'string')
+        || (effect.kind === 'UnblockableRaceByPower'
+          && (!Number.isInteger(effect.power) || effect.power < 0))) {
+        throw new Error('Snapshot contains an invalid pending turn effect.');
+      }
+      if (effect.kind === 'UntapCivilization') {
+        game.pendingTurnEffects.push({
+          kind: effect.kind,
+          owner: getPlayer(effect.ownerIndex),
+          civilization: effect.civilization,
+        });
+      } else if (effect.kind === 'UnblockableRaceByPower') {
+        game.pendingTurnEffects.push({
+          kind: effect.kind,
+          owner: getPlayer(effect.ownerIndex),
+          race: effect.race,
+          power: effect.power,
+        });
+      } else if (effect.kind === 'BlockBreaksShield') {
+        game.pendingTurnEffects.push({
+          kind: effect.kind,
+          owner: getPlayer(effect.ownerIndex),
+          civilization: effect.civilization,
+        });
+      } else {
+        game.pendingTurnEffects.push({
+          kind: effect.kind,
+          owner: getPlayer(effect.ownerIndex),
+          race: effect.race,
+        });
+      }
+    }
     game.shieldTriggerOwner = snapshot.shieldTriggerOwnerIndex === null
       ? null
       : getPlayer(snapshot.shieldTriggerOwnerIndex);
+    const scryCardKeys = snapshot.scryCardKeys ?? [];
+    if (snapshot.scryOwnerIndex === null || snapshot.scryOwnerIndex === undefined) {
+      if (scryCardKeys.length !== 0) {
+        throw new Error('Snapshot has scry cards without an active scry owner.');
+      }
+    } else {
+      if (snapshot.scryOwnerIndex !== 0 && snapshot.scryOwnerIndex !== 1) {
+        throw new Error('Snapshot contains an invalid scry owner.');
+      }
+      const owner = getPlayer(snapshot.scryOwnerIndex);
+      if (scryCardKeys.length === 0
+        || scryCardKeys.some((key, index) => owner.deck[index] !== getCard(key))) {
+        throw new Error('Snapshot scry cards do not match the owner deck top.');
+      }
+      game.scryOwner = owner;
+      game.scryCards.push(...scryCardKeys.map(getCard));
+    }
 
     if (snapshot.attackDecision !== null) {
       const decision = snapshot.attackDecision;
@@ -481,6 +667,18 @@ export class DuelGame {
       .filter((index) => index >= 0);
   }
 
+  get scryWindowActive(): boolean {
+    return this.scryOwner !== null;
+  }
+
+  get scryOwnerPlayer(): Player | null {
+    return this.scryOwner;
+  }
+
+  get scryCardsInWindow(): readonly Card[] {
+    return this.scryCards;
+  }
+
   get attackDecisionWindowActive(): boolean {
     return this.attackDecision !== null;
   }
@@ -503,6 +701,139 @@ export class DuelGame {
 
   get attackDecisionTargets(): readonly CardInstance[] {
     return this.attackDecision?.targets ?? [];
+  }
+
+  canUseTapAbility(player: Player, creatureIndex: number): boolean {
+    if (this.isGameOver || this.phase !== 'Main' || this.shieldTriggerWindowActive
+      || this.scryWindowActive || player !== this.activePlayer || this.hasAttackedThisTurn
+      || !Number.isInteger(creatureIndex) || creatureIndex < 0
+      || creatureIndex >= player.battleZone.length) {
+      return false;
+    }
+    const creature = player.battleZone[creatureIndex];
+    if (!creature.card.hasTapAbility || creature.isTapped || creature.isSummoningSick) {
+      return false;
+    }
+    return creature.card.tapAbilities.some((effect) => {
+      if (effect.id === 'Tap_NotModelled' || !supportedTapAbilityIds.has(effect.id)) {
+        return false;
+      }
+      if (effect.id === 'Tap_ChooseShieldLook') {
+        return player.shieldCount > 0;
+      }
+      if (effect.id === 'Tap_ScryTopCards') {
+        return player.deck.length >= Math.max(1, effect.value);
+      }
+      if (effect.target === 'None') {
+        return effect.id !== 'Tap_ChooseRaceGrantSlayerEot'
+          && effect.id !== 'Tap_ChooseRaceUntapEot'
+          && effect.id !== 'Tap_ChooseRaceToHandEot'
+          && effect.id !== 'Tap_ChooseRaceMustAttackPowerAttackerEot'
+          && effect.id !== 'Tap_ChooseRaceUnblockableByPowerEot'
+          || this.legalRaceChoices().length > 0;
+      }
+      return this.isSupportedTapTarget(effect.id)
+        && this.tapAbilityTargetPool(player, effect).length > 0;
+    });
+  }
+
+  canUseCrewAbility(player: Player, abilityIndex: number, payerIndex: number): boolean {
+    if (this.isGameOver || this.phase !== 'Main' || this.shieldTriggerWindowActive
+      || this.scryWindowActive || player !== this.activePlayer || this.hasAttackedThisTurn
+      || !Number.isInteger(abilityIndex) || abilityIndex < 0
+      || abilityIndex >= player.battleZone.length || !Number.isInteger(payerIndex)
+      || payerIndex < 0 || payerIndex >= player.battleZone.length) {
+      return false;
+    }
+    const ability = player.battleZone[abilityIndex];
+    const payer = player.battleZone[payerIndex];
+    if (!ability.card.hasCrew || !ability.card.hasTapAbility
+      || payer.isTapped || payer.isSummoningSick
+      || (payer !== ability
+        && !this.civilizationMatches(payer.card.civilization, ability.card.crewCivilization!))) {
+      return false;
+    }
+    return ability.card.tapAbilities.some((effect) => {
+      if (effect.id === 'Tap_NotModelled' || !supportedTapAbilityIds.has(effect.id)) {
+        return false;
+      }
+      if (effect.id === 'Tap_ChooseShieldLook') {
+        return player.shieldCount > 0;
+      }
+      if (effect.id === 'Tap_ScryTopCards') {
+        return player.deck.length >= Math.max(1, effect.value);
+      }
+      if (effect.target === 'None') {
+        return effect.id !== 'Tap_ChooseRaceGrantSlayerEot'
+          && effect.id !== 'Tap_ChooseRaceUntapEot'
+          && effect.id !== 'Tap_ChooseRaceToHandEot'
+          && effect.id !== 'Tap_ChooseRaceMustAttackPowerAttackerEot'
+          && effect.id !== 'Tap_ChooseRaceUnblockableByPowerEot'
+          || this.legalRaceChoices().length > 0;
+      }
+      return this.isSupportedTapTarget(effect.id)
+        && this.tapAbilityTargetPool(player, effect).length > 0;
+    });
+  }
+
+  tapAbilityTargetPool(
+    player: Player,
+    effect: Card['tapAbilities'][number],
+  ): CardInstance[] {
+    const opponent = this.opponentOf(player);
+    let pool: CardInstance[] = [];
+    switch (effect.target) {
+      case 'OwnCreature':
+        pool = player.battleZone;
+        break;
+      case 'OpponentCreature':
+        pool = opponent.battleZone;
+        break;
+      case 'AnyCreature':
+        pool = [...player.battleZone, ...opponent.battleZone];
+        break;
+      case 'OwnManaZone':
+        pool = player.manaZone;
+        break;
+      case 'OpponentManaZone':
+        pool = opponent.manaZone;
+        break;
+      case 'OwnGraveyard':
+        pool = player.graveyard;
+        break;
+      default:
+        return [];
+    }
+
+    switch (effect.id) {
+      case 'Tap_DestroyPowerAtMost':
+        return pool.filter((target) => this.currentPower(target) <= effect.value);
+      case 'Tap_DestroyBlocker':
+        return pool.filter((target) => target.card.hasKeyword('Blocker'));
+      case 'Tap_ReturnSpellFromManaToHand':
+        return effect.target === 'OwnManaZone'
+          ? pool.filter((target) => target.card.cardType === 'Spell')
+          : [];
+      case 'Tap_ReturnCreatureFromManaToHand':
+        return effect.target === 'OwnManaZone'
+          ? pool.filter((target) => target.card.isCreature)
+          : [];
+      case 'Tap_ReturnManaCardToHand':
+        return effect.target === 'OpponentManaZone' ? pool : [];
+      case 'Tap_ReturnGraveCreatureToHand':
+        return effect.target === 'OwnGraveyard'
+          ? pool.filter((target) =>
+            target.card.isCreature
+            && this.civilizationMatches(target.card.civilization, effect.data))
+          : [];
+      case 'Tap_GrantDoubleBreakerEot':
+        return pool.filter((target) =>
+          this.civilizationMatches(target.card.civilization, effect.data));
+      case 'Tap_TapOpponentCreature':
+        return pool.filter((target) => !target.isTapped);
+      default:
+        return pool;
+    }
   }
 
   acceptAttackLookAtShields(shieldIndices: readonly number[]): void {
@@ -586,6 +917,7 @@ export class DuelGame {
 
   startTurn(): void {
     this.ensureGameIsRunning();
+    this.ensureScryWindowClosed();
     const active = this.activePlayer;
 
     for (const mana of active.manaZone) {
@@ -629,6 +961,19 @@ export class DuelGame {
       if (player.battleZone.length === 1 && player.battleZone[0].card.hasKeyword('Survivor')) {
         this.destroyCreature(player.battleZone[0]);
       }
+    }
+
+    this.resolvePendingTapTurnEffects();
+    for (const creature of this.pendingDestroyAtEndOfTurn) {
+      if (creature.zone === 'BattleZone') {
+        this.destroyCreature(creature);
+      }
+    }
+    this.pendingTurnEffects.length = 0;
+    this.pendingDestroyAfterBattle.clear();
+    this.pendingDestroyAtEndOfTurn.clear();
+    this.pendingMustAttackRaces.clear();
+    for (const player of [this.player1, this.player2]) {
       for (const creature of player.battleZone) {
         creature.clearEndOfTurnKeywords();
         creature.tempPower = 0;
@@ -645,6 +990,7 @@ export class DuelGame {
     if (this.isGameOver) {
       return;
     }
+    this.clearScryWindow();
     if (player === this.player1) {
       this.winner = this.player2;
     } else if (player === this.player2) {
@@ -679,6 +1025,516 @@ export class DuelGame {
     instance.zone = 'ManaZone';
     this.activePlayer.manaZone.push(instance);
     this.manaChargedThisTurn = true;
+  }
+
+  activateTapAbility(
+    creatureIndex: number,
+    targets: readonly CreatureTarget[] = [],
+    race?: string,
+  ): void {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot use a tap ability after a creature has attacked.');
+    }
+    if (!Number.isInteger(creatureIndex)
+      || creatureIndex < 0
+      || creatureIndex >= this.activePlayer.battleZone.length) {
+      throw new RuleViolationError('The creature index is out of range of the battle zone.');
+    }
+    const creature = this.activePlayer.battleZone[creatureIndex];
+    if (!creature.card.hasTapAbility) {
+      throw new RuleViolationError(`'${creature.card.name}' has no tap ability.`);
+    }
+    if (creature.isTapped) {
+      throw new RuleViolationError(`'${creature.card.name}' is already tapped.`);
+    }
+    if (creature.isSummoningSick) {
+      throw new RuleViolationError(
+        `'${creature.card.name}' has summoning sickness and cannot use its tap ability.`,
+      );
+    }
+    this.resolveTapAbilityEffects(creature, targets, race, creature);
+  }
+
+  activateCrewAbility(
+    abilityIndex: number,
+    payerIndex: number,
+    targets: readonly CreatureTarget[] = [],
+    race?: string,
+  ): void {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot use a Crew ability after a creature has attacked.');
+    }
+    if (!Number.isInteger(abilityIndex)
+      || abilityIndex < 0
+      || abilityIndex >= this.activePlayer.battleZone.length) {
+      throw new RuleViolationError('The creature index is out of range of the battle zone.');
+    }
+    if (!Number.isInteger(payerIndex)
+      || payerIndex < 0
+      || payerIndex >= this.activePlayer.battleZone.length) {
+      throw new RuleViolationError('The Crew payer index is out of range of the battle zone.');
+    }
+    const ability = this.activePlayer.battleZone[abilityIndex];
+    if (!ability.card.hasCrew) {
+      throw new RuleViolationError(`'${ability.card.name}' has no Crew ability.`);
+    }
+    if (!ability.card.hasTapAbility) {
+      throw new RuleViolationError(`'${ability.card.name}' has no tap ability.`);
+    }
+    const payer = this.activePlayer.battleZone[payerIndex];
+    if (payer.isTapped) {
+      throw new RuleViolationError(`'${payer.card.name}' is already tapped.`);
+    }
+    if (payer.isSummoningSick) {
+      throw new RuleViolationError(
+        `'${payer.card.name}' has summoning sickness and cannot tap for a Crew ability.`,
+      );
+    }
+    if (payer !== ability
+      && !this.civilizationMatches(payer.card.civilization, ability.card.crewCivilization!)) {
+      throw new RuleViolationError(
+        `'${payer.card.name}' is not a ${ability.card.crewCivilization} creature and cannot tap for '${ability.card.name}'.`,
+      );
+    }
+    this.resolveTapAbilityEffects(ability, targets, race, payer);
+  }
+
+  private resolveTapAbilityEffects(
+    source: CardInstance,
+    targets: readonly CreatureTarget[],
+    race: string | undefined,
+    payer: CardInstance,
+  ): void {
+    const resolvedTargets: (CardInstance | null)[] = [];
+    let targetCursor = 0;
+    for (const effect of source.card.tapAbilities) {
+      if (!supportedTapAbilityIds.has(effect.id)) {
+        throw new RuleViolationError(
+          `The NestJS rules engine does not yet support tap ability '${effect.id}' on '${source.card.name}'.`,
+        );
+      }
+      if (effect.target === 'None') {
+        if (effect.id === 'Tap_ChooseRaceGrantSlayerEot'
+          || effect.id === 'Tap_ChooseRaceUntapEot'
+          || effect.id === 'Tap_ChooseRaceToHandEot'
+          || effect.id === 'Tap_ChooseRaceMustAttackPowerAttackerEot'
+          || effect.id === 'Tap_ChooseRaceUnblockableByPowerEot') {
+          const legalRaces = this.legalRaceChoices();
+          if (race === undefined
+            || !legalRaces.some((choice) => choice.toLowerCase() === race.toLowerCase())) {
+            throw new RuleViolationError(
+              `'${source.card.name}' needs a race in the battle zone for its tap ability.`,
+            );
+          }
+        } else if (effect.id !== 'Tap_Draw'
+          && effect.id !== 'Tap_ChargeMana'
+          && effect.id !== 'Tap_DiscardRandom'
+          && effect.id !== 'Tap_GrantUnblockableCivEot'
+          && effect.id !== 'Tap_GrantCanAttackUntappedCivEot'
+          && effect.id !== 'Tap_GraveToMana'
+          && effect.id !== 'Tap_HandToMana'
+          && effect.id !== 'Tap_ManaToGrave'
+          && effect.id !== 'Tap_OpponentDestroysOwnCreature'
+          && effect.id !== 'Tap_DeckSearchCreatureToHand'
+          && effect.id !== 'Tap_DeckSearchDragonSummonEotDestroy'
+          && effect.id !== 'Tap_UntapOwnCivEot'
+          && effect.id !== 'Tap_ChooseRaceToHandEot'
+          && effect.id !== 'Tap_ChooseRaceMustAttackPowerAttackerEot'
+          && effect.id !== 'Tap_ChooseRaceUnblockableByPowerEot'
+          && effect.id !== 'Tap_BlockBreaksShieldEot'
+          && effect.id !== 'Tap_GrantOwnCivPowerDoubleBreakerDestroyEot') {
+          throw new RuleViolationError(
+            `The NestJS rules engine does not yet support tap ability '${effect.id}' without a target.`,
+          );
+        }
+        resolvedTargets.push(null);
+        continue;
+      }
+      if (!this.isSupportedTapTarget(effect.id)) {
+        throw new RuleViolationError(
+          `The NestJS rules engine does not yet support target scope '${effect.target}' for tap ability '${effect.id}'.`,
+        );
+      }
+      const target = targets[targetCursor];
+      if (target === undefined) {
+        throw new RuleViolationError(`'${source.card.name}' needs a target for its tap ability.`);
+      }
+      resolvedTargets.push(this.resolveTapTarget(effect, this.activePlayer, target));
+      targetCursor += 1;
+    }
+    if (targetCursor !== targets.length) {
+      throw new RuleViolationError(`'${source.card.name}' received too many targets for its tap ability.`);
+    }
+    this.ensureBattleEffectsSupported();
+
+    payer.tap();
+    source.card.tapAbilities.forEach((effect, index) => {
+      const target = resolvedTargets[index];
+      if (target !== null) {
+        this.applyTapTargetedEffect(effect, target);
+        return;
+      }
+      if (effect.id === 'Tap_Draw') {
+        this.drawToHand(this.activePlayer, Math.max(0, effect.value));
+      } else if (effect.id === 'Tap_ChargeMana') {
+        this.chargeTopOfDeck(this.activePlayer);
+      } else if (effect.id === 'Tap_DiscardRandom') {
+        this.discardRandom(this.opponentOf(this.activePlayer), Math.max(0, effect.value));
+      } else if (effect.id === 'Tap_GrantUnblockableCivEot'
+        || effect.id === 'Tap_GrantCanAttackUntappedCivEot') {
+        const keyword = effect.id === 'Tap_GrantUnblockableCivEot'
+          ? 'Unblockable'
+          : 'CanAttackUntappedCreatures';
+        for (const creature of this.activePlayer.battleZone) {
+          if (this.civilizationMatches(creature.card.civilization, effect.data)) {
+            creature.gainKeywordUntilEndOfTurn(keyword);
+          }
+        }
+      } else if (effect.id === 'Tap_GraveToMana') {
+        this.moveGraveToMana(this.activePlayer, Math.max(0, effect.value), '');
+      } else if (effect.id === 'Tap_HandToMana') {
+        this.moveHandToMana(this.activePlayer, Math.max(0, effect.value));
+      } else if (effect.id === 'Tap_ManaToGrave') {
+        this.moveManaToGrave(this.player1);
+        this.moveManaToGrave(this.player2);
+      } else if (effect.id === 'Tap_OpponentDestroysOwnCreature') {
+        this.opponentSacrificesCreature(this.opponentOf(this.activePlayer));
+      } else if (effect.id === 'Tap_DeckSearchCreatureToHand') {
+        this.searchStrongestCreatureToHand(this.activePlayer);
+      } else if (effect.id === 'Tap_DeckSearchDragonSummonEotDestroy') {
+        this.searchDragonAndSummon(this.activePlayer, effect.data);
+      } else if (effect.id === 'Tap_UntapOwnCivEot') {
+        this.pendingTurnEffects.push({
+          kind: 'UntapCivilization',
+          owner: this.activePlayer,
+          civilization: effect.data,
+        });
+      } else if (effect.id === 'Tap_ChooseRaceUntapEot' && race !== undefined) {
+        this.pendingTurnEffects.push({
+          kind: 'UntapRace',
+          owner: this.activePlayer,
+          race,
+        });
+      } else if (effect.id === 'Tap_ChooseRaceToHandEot' && race !== undefined) {
+        this.pendingTurnEffects.push({
+          kind: 'ReturnRaceToHand',
+          owner: this.activePlayer,
+          race,
+        });
+      } else if (effect.id === 'Tap_GrantOwnCivPowerDoubleBreakerDestroyEot') {
+        for (const creature of this.activePlayer.battleZone) {
+          if (this.civilizationMatches(creature.card.civilization, effect.data)) {
+            creature.tempPower += Math.max(0, effect.value);
+            creature.gainKeywordUntilEndOfTurn('DoubleBreaker');
+            this.pendingDestroyAfterBattle.add(creature);
+          }
+        }
+      } else if (effect.id === 'Tap_ChooseRaceMustAttackPowerAttackerEot' && race !== undefined) {
+        for (const player of [this.player1, this.player2]) {
+          for (const creature of player.battleZone) {
+            if (creature.card.race.toLowerCase() === race.toLowerCase()) {
+              creature.tempAttackPower += Math.max(0, effect.value);
+            }
+          }
+        }
+        for (const creature of this.activePlayer.battleZone) {
+          if (creature.card.race.toLowerCase() === race.toLowerCase()) {
+            this.pendingMustAttackRaces.add(creature.card.race.toLowerCase());
+          }
+        }
+      } else if (effect.id === 'Tap_ChooseRaceUnblockableByPowerEot' && race !== undefined) {
+        this.pendingTurnEffects.push({
+          kind: 'UnblockableRaceByPower',
+          owner: this.activePlayer,
+          race,
+          power: Math.max(0, effect.value),
+        });
+      } else if (effect.id === 'Tap_BlockBreaksShieldEot') {
+        this.pendingTurnEffects.push({
+          kind: 'BlockBreaksShield',
+          owner: this.activePlayer,
+          civilization: effect.data,
+        });
+      } else if (effect.id === 'Tap_ChooseRaceGrantSlayerEot' && race !== undefined) {
+        for (const player of [this.player1, this.player2]) {
+          for (const creature of player.battleZone) {
+            if (creature.card.race.toLowerCase() === race.toLowerCase()) {
+              creature.gainKeywordUntilEndOfTurn('Slayer');
+            }
+          }
+        }
+      }
+    });
+  }
+
+  activateTapAbilityScry(creatureIndex: number): void {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot use a tap ability after a creature has attacked.');
+    }
+    if (!Number.isInteger(creatureIndex)
+      || creatureIndex < 0
+      || creatureIndex >= this.activePlayer.battleZone.length) {
+      throw new RuleViolationError('The creature index is out of range of the battle zone.');
+    }
+    const creature = this.activePlayer.battleZone[creatureIndex];
+    if (!creature.card.hasTapAbility) {
+      throw new RuleViolationError(`'${creature.card.name}' has no tap ability.`);
+    }
+    if (creature.isTapped) {
+      throw new RuleViolationError(`'${creature.card.name}' is already tapped.`);
+    }
+    if (creature.isSummoningSick) {
+      throw new RuleViolationError(
+        `'${creature.card.name}' has summoning sickness and cannot use its tap ability.`,
+      );
+    }
+    const effect = creature.card.tapAbilities.find((item) => item.id === 'Tap_ScryTopCards');
+    if (effect === undefined) {
+      throw new RuleViolationError(`'${creature.card.name}' has no 'Tap_ScryTopCards' tap ability.`);
+    }
+    const count = Math.max(1, effect.value);
+    if (this.activePlayer.deck.length < count) {
+      throw new RuleViolationError('Your deck does not have enough cards to look at.');
+    }
+    this.ensureBattleEffectsSupported();
+    creature.tap();
+    this.scryOwner = this.activePlayer;
+    this.scryCards.length = 0;
+    this.scryCards.push(...this.activePlayer.deck.slice(0, count));
+  }
+
+  activateTapAbilityShield(creatureIndex: number, shieldIndex: number): Card {
+    this.ensureTurnPhase('Main');
+    this.ensureShieldTriggerWindowClosed();
+    if (this.hasAttackedThisTurn) {
+      throw new RuleViolationError('You cannot use a tap ability after a creature has attacked.');
+    }
+    if (!Number.isInteger(creatureIndex)
+      || creatureIndex < 0
+      || creatureIndex >= this.activePlayer.battleZone.length) {
+      throw new RuleViolationError('The creature index is out of range of the battle zone.');
+    }
+    const creature = this.activePlayer.battleZone[creatureIndex];
+    if (!creature.card.hasTapAbility) {
+      throw new RuleViolationError(`'${creature.card.name}' has no tap ability.`);
+    }
+    if (creature.isTapped) {
+      throw new RuleViolationError(`'${creature.card.name}' is already tapped.`);
+    }
+    if (creature.isSummoningSick) {
+      throw new RuleViolationError(
+        `'${creature.card.name}' has summoning sickness and cannot use its tap ability.`,
+      );
+    }
+    if (!creature.card.tapAbilities.some((effect) => effect.id === 'Tap_ChooseShieldLook')) {
+      throw new RuleViolationError(`'${creature.card.name}' has no 'Tap_ChooseShieldLook' tap ability.`);
+    }
+    if (!Number.isInteger(shieldIndex)
+      || shieldIndex < 0
+      || shieldIndex >= this.activePlayer.shields.length) {
+      throw new RuleViolationError("That shield is not in the player's shield zone.");
+    }
+    this.ensureBattleEffectsSupported();
+    creature.tap();
+    return this.activePlayer.shields[shieldIndex];
+  }
+
+  submitScryOrder(owner: Player, orderedIndices: readonly number[]): void {
+    if (this.scryOwner === null) {
+      throw new RuleViolationError('There is no pending deck-order decision.');
+    }
+    if (owner !== this.scryOwner) {
+      throw new RuleViolationError('Only the scry owner may submit the deck order.');
+    }
+    if (orderedIndices.length !== this.scryCards.length
+      || orderedIndices.some((index) =>
+        !Number.isInteger(index) || index < 0 || index >= this.scryCards.length)
+      || new Set(orderedIndices).size !== this.scryCards.length) {
+      throw new RuleViolationError('The returned deck order does not match the cards that were looked at.');
+    }
+    const orderedCards = orderedIndices.map((index) => this.scryCards[index]);
+    owner.deck.splice(0, orderedCards.length, ...orderedCards);
+    this.clearScryWindow();
+  }
+
+  private clearScryWindow(): void {
+    this.scryOwner = null;
+    this.scryCards.length = 0;
+  }
+
+  private legalRaceChoices(): string[] {
+    return [...new Set(
+      [this.player1, this.player2]
+        .flatMap((player) => player.battleZone)
+        .map((creature) => creature.card.race.trim())
+        .filter((race) => race.length > 0),
+    )].sort((left, right) => left.localeCompare(right, undefined, { sensitivity: 'base' }));
+  }
+
+  private isSupportedTapTarget(effectId: string): boolean {
+    return [
+      'Tap_AddOwnCreatureToShields',
+      'Tap_BoostPowerEot',
+      'Tap_DestroyBlocker',
+      'Tap_DestroyPowerAtMost',
+      'Tap_GrantDoubleBreakerEot',
+      'Tap_GrantSlayerEot',
+      'Tap_GrantSpeedAttackerEot',
+      'Tap_GrantUnblockableEot',
+      'Tap_ReturnToHand',
+      'Tap_ReturnSpellFromManaToHand',
+      'Tap_ReturnCreatureFromManaToHand',
+      'Tap_ReturnManaCardToHand',
+      'Tap_ReturnGraveCreatureToHand',
+      'Tap_TapOpponentCreature',
+    ].includes(effectId);
+  }
+
+  private resolveTapTarget(
+    effect: Card['tapAbilities'][number],
+    actor: Player,
+    target: CreatureTarget,
+  ): CardInstance {
+    if (target.owner !== this.player1 && target.owner !== this.player2) {
+      throw new RuleViolationError('The target does not belong to this game.');
+    }
+    const zone = this.tapTargetZone(actor, effect.target, target.owner);
+    if (zone === null) {
+      throw new RuleViolationError(`'${effect.id}' uses an unsupported target scope.`);
+    }
+    const requiredScope: Record<string, string> = {
+      Tap_ReturnSpellFromManaToHand: 'OwnManaZone',
+      Tap_ReturnCreatureFromManaToHand: 'OwnManaZone',
+      Tap_ReturnManaCardToHand: 'OpponentManaZone',
+      Tap_ReturnGraveCreatureToHand: 'OwnGraveyard',
+    };
+    if (requiredScope[effect.id] !== undefined && effect.target !== requiredScope[effect.id]) {
+      throw new RuleViolationError(`'${effect.id}' uses an unsupported target scope.`);
+    }
+    if (!Number.isInteger(target.index)
+      || target.index < 0
+      || target.index >= zone.length) {
+      throw new RuleViolationError('The tap-ability target index is out of range.');
+    }
+    const instance = zone[target.index];
+    if ((effect.target === 'OwnCreature' || effect.target === 'OpponentCreature'
+      || effect.target === 'AnyCreature') && !instance.card.isCreature) {
+      throw new RuleViolationError(`'${instance.card.name}' is not a creature.`);
+    }
+    if ((effect.target === 'OwnCreature' || effect.target === 'OwnManaZone'
+      || effect.target === 'OwnGraveyard') && target.owner !== actor) {
+      throw new RuleViolationError(
+        effect.target === 'OwnCreature'
+          ? `'${effect.id}' cannot target that creature.`
+          : `'${effect.id}' must target one of your own cards.`,
+      );
+    }
+    if ((effect.target === 'OpponentCreature' || effect.target === 'OpponentManaZone')
+      && target.owner === actor) {
+      throw new RuleViolationError(
+        effect.target === 'OpponentCreature'
+          ? `'${effect.id}' cannot target that creature.`
+          : `'${effect.id}' must target one of your opponent's cards.`,
+      );
+    }
+    if (effect.id === 'Tap_TapOpponentCreature' && instance.isTapped) {
+      throw new RuleViolationError(`'${instance.card.name}' cannot be targeted by this tap ability.`);
+    }
+    if (effect.id === 'Tap_DestroyPowerAtMost'
+      && this.currentPower(instance) > effect.value) {
+      throw new RuleViolationError(
+        `'${instance.card.name}' has power greater than ${effect.value} and cannot be destroyed.`,
+      );
+    }
+    if (effect.id === 'Tap_DestroyBlocker' && !instance.card.hasKeyword('Blocker')) {
+      throw new RuleViolationError(`'${instance.card.name}' cannot be targeted by this tap ability.`);
+    }
+    if (effect.id === 'Tap_GrantDoubleBreakerEot'
+      && !this.civilizationMatches(instance.card.civilization, effect.data)) {
+      throw new RuleViolationError(`'${instance.card.name}' cannot be targeted by this tap ability.`);
+    }
+    if (effect.id === 'Tap_ReturnSpellFromManaToHand' && instance.card.cardType !== 'Spell') {
+      throw new RuleViolationError(`'${instance.card.name}' is not a spell.`);
+    }
+    if (effect.id === 'Tap_ReturnCreatureFromManaToHand'
+      && !instance.card.isCreature) {
+      throw new RuleViolationError(`'${instance.card.name}' is not a creature.`);
+    }
+    if (effect.id === 'Tap_ReturnGraveCreatureToHand'
+      && (!instance.card.isCreature
+        || !this.civilizationMatches(instance.card.civilization, effect.data))) {
+      throw new RuleViolationError(`'${instance.card.name}' cannot be targeted by this tap ability.`);
+    }
+    return instance;
+  }
+
+  private tapTargetZone(
+    _actor: Player,
+    scope: string,
+    owner: Player,
+  ): CardInstance[] | null {
+    if (scope === 'OwnCreature' || scope === 'OpponentCreature' || scope === 'AnyCreature') {
+      return owner.battleZone;
+    }
+    if (scope === 'OwnManaZone' || scope === 'OpponentManaZone') {
+      return owner.manaZone;
+    }
+    if (scope === 'OwnGraveyard') {
+      return owner.graveyard;
+    }
+    return null;
+  }
+
+  private applyTapTargetedEffect(
+    effect: Card['tapAbilities'][number],
+    target: CardInstance,
+  ): void {
+    switch (effect.id) {
+      case 'Tap_ReturnToHand':
+      case 'Tap_ReturnSpellFromManaToHand':
+      case 'Tap_ReturnCreatureFromManaToHand':
+      case 'Tap_ReturnManaCardToHand':
+      case 'Tap_ReturnGraveCreatureToHand':
+        this.returnToHand(target);
+        break;
+      case 'Tap_TapOpponentCreature':
+        target.tap();
+        break;
+      case 'Tap_DestroyPowerAtMost':
+      case 'Tap_DestroyBlocker':
+        this.destroyCreature(target);
+        break;
+      case 'Tap_BoostPowerEot':
+        target.tempPower += effect.value;
+        break;
+      case 'Tap_GrantUnblockableEot':
+        target.gainKeywordUntilEndOfTurn('Unblockable');
+        break;
+      case 'Tap_GrantSlayerEot':
+        target.gainKeywordUntilEndOfTurn('Slayer');
+        break;
+      case 'Tap_GrantSpeedAttackerEot':
+        target.gainKeywordUntilEndOfTurn('SpeedAttacker');
+        break;
+      case 'Tap_GrantDoubleBreakerEot':
+        target.gainKeywordUntilEndOfTurn('DoubleBreaker');
+        break;
+      case 'Tap_AddOwnCreatureToShields': {
+        const owner = target.owner;
+        if (owner !== null) {
+          owner.battleZone.splice(owner.battleZone.indexOf(target), 1);
+          target.zone = 'Shields';
+          owner.shields.push(target.card);
+        }
+        break;
+      }
+    }
   }
 
   summonCreature(handIndex: number, target?: CreatureTarget): CardInstance {
@@ -800,7 +1656,8 @@ export class DuelGame {
       .filter(({ blocker }) =>
         blocker.card.isCreature
         && blocker.card.hasKeyword('Blocker')
-        && !blocker.isTapped)
+        && !blocker.isTapped
+        && this.canBeBlockedByPower(attacker, blocker))
       .map(({ index }) => index);
   }
 
@@ -874,6 +1731,13 @@ export class DuelGame {
       this.requireReadyBlocker(defender, blockerIndex, attacker);
       blocker.isTapped = true;
       this.battle(attacker, blocker);
+      if (defender.shieldCount > 0
+        && this.pendingTurnEffects.some((effect) =>
+          effect.kind === 'BlockBreaksShield'
+          && effect.owner === active
+          && this.civilizationMatches(attacker.card.civilization, effect.civilization))) {
+        this.breakShields(defender, 1);
+      }
       this.resolveBlockedTriggers(attacker, defender);
       return;
     }
@@ -1013,7 +1877,8 @@ export class DuelGame {
     const active = this.activePlayer;
     const defender = this.opponent;
     return active.battleZone.filter((creature) => {
-      if (!creature.card.hasKeyword('AttacksEachTurn')
+      if ((!creature.card.hasKeyword('AttacksEachTurn')
+        && !this.pendingMustAttackRaces.has(creature.card.race.toLowerCase()))
         || creature.isTapped
         || creature.isSummoningSick
         || creature.attackedThisTurn) {
@@ -1077,7 +1942,25 @@ export class DuelGame {
     if (!this.canBeBlocked(attacker)) {
       throw new RuleViolationError(`'${attacker.card.name}' cannot be blocked.`);
     }
+    const powerCap = this.blockPowerRestriction(attacker);
+    if (powerCap !== null && this.currentPower(blocker) <= powerCap) {
+      throw new RuleViolationError(
+        `'${attacker.card.name}' cannot be blocked by creatures with power ${powerCap} or less.`,
+      );
+    }
     return blocker;
+  }
+
+  private canBeBlockedByPower(attacker: CardInstance, blocker: CardInstance): boolean {
+    const powerCap = this.blockPowerRestriction(attacker);
+    return powerCap === null || this.currentPower(blocker) > powerCap;
+  }
+
+  private blockPowerRestriction(attacker: CardInstance): number | null {
+    const effect = this.pendingTurnEffects.find((candidate) =>
+      candidate.kind === 'UnblockableRaceByPower'
+      && candidate.race.toLowerCase() === attacker.card.race.toLowerCase());
+    return effect?.kind === 'UnblockableRaceByPower' ? effect.power : null;
   }
 
   private canBeBlocked(attacker: CardInstance): boolean {
@@ -1126,6 +2009,12 @@ export class DuelGame {
     if (attacker.hasKeywordNow('Slayer')) {
       this.destroyCreature(defender);
     }
+    if (this.pendingDestroyAfterBattle.has(attacker) && attacker.zone === 'BattleZone') {
+      this.destroyCreature(attacker);
+    }
+    if (this.pendingDestroyAfterBattle.has(defender) && defender.zone === 'BattleZone') {
+      this.destroyCreature(defender);
+    }
   }
 
   private destroyCreature(creature: CardInstance): void {
@@ -1149,6 +2038,14 @@ export class DuelGame {
       }
     }
     creature.underneath.length = 0;
+    if (this.pendingTurnEffects.some((effect) =>
+      effect.kind === 'ReturnRaceToHand'
+      && effect.owner === owner
+      && creature.card.race.toLowerCase() === effect.race.toLowerCase())) {
+      creature.zone = 'Hand';
+      owner.hand.push(creature);
+      return;
+    }
     if (creature.card.effects.some((effect) => effect.id === 'OnDestroyed_ToHand')) {
       creature.zone = 'Hand';
       owner.hand.push(creature);
@@ -1565,12 +2462,63 @@ export class DuelGame {
     if (owner === null) {
       return;
     }
-    owner.battleZone.splice(owner.battleZone.indexOf(target), 1);
+    if (target.zone === 'BattleZone') {
+      const index = owner.battleZone.indexOf(target);
+      if (index < 0) {
+        return;
+      }
+      owner.battleZone.splice(index, 1);
+      for (const underneath of target.underneath) {
+        if (underneath.owner !== null && underneath.zone === 'Underneath') {
+          underneath.zone = 'Graveyard';
+          underneath.owner.graveyard.push(underneath);
+        }
+      }
+      target.underneath.length = 0;
+    } else if (target.zone === 'ManaZone') {
+      const index = owner.manaZone.indexOf(target);
+      if (index < 0) {
+        return;
+      }
+      owner.manaZone.splice(index, 1);
+    } else if (target.zone === 'Graveyard') {
+      const index = owner.graveyard.indexOf(target);
+      if (index < 0) {
+        return;
+      }
+      owner.graveyard.splice(index, 1);
+    } else {
+      return;
+    }
     target.zone = 'Hand';
     target.isTapped = false;
     target.isSummoningSick = false;
     target.attackedThisTurn = false;
     owner.hand.push(target);
+  }
+
+  private searchDragonAndSummon(player: Player, raceFilter: string): void {
+    let bestIndex = -1;
+    for (let index = 0; index < player.deck.length; index += 1) {
+      const candidate = player.deck[index];
+      if (!candidate.isCreature
+        || !candidate.race.toLowerCase().includes(raceFilter.toLowerCase())) {
+        continue;
+      }
+      if (bestIndex < 0 || candidate.power > player.deck[bestIndex].power) {
+        bestIndex = index;
+      }
+    }
+    if (bestIndex >= 0) {
+      const [card] = player.deck.splice(bestIndex, 1);
+      const creature = new CardInstance(card, player);
+      creature.zone = 'BattleZone';
+      creature.isSummoningSick = false;
+      creature.gainKeywordUntilEndOfTurn('SpeedAttacker');
+      player.battleZone.push(creature);
+      this.pendingDestroyAtEndOfTurn.add(creature);
+    }
+    this.shuffleDeck(player);
   }
 
   private moveGraveToHand(player: Player, count: number, filter: string): void {
@@ -1607,6 +2555,14 @@ export class DuelGame {
       instance.zone = 'ManaZone';
       player.manaZone.push(instance);
       moved += 1;
+    }
+  }
+
+  private moveHandToMana(player: Player, count: number): void {
+    for (let index = 0; index < count && player.hand.length > 0; index += 1) {
+      const instance = player.hand.shift()!;
+      instance.zone = 'ManaZone';
+      player.manaZone.push(instance);
     }
   }
 
@@ -1670,6 +2626,25 @@ export class DuelGame {
     this.shuffleDeck(player);
   }
 
+  private searchStrongestCreatureToHand(player: Player): void {
+    let bestIndex = -1;
+    for (let index = 0; index < player.deck.length; index += 1) {
+      if (!player.deck[index].isCreature) {
+        continue;
+      }
+      if (bestIndex < 0 || player.deck[index].power > player.deck[bestIndex].power) {
+        bestIndex = index;
+      }
+    }
+    if (bestIndex >= 0) {
+      const [card] = player.deck.splice(bestIndex, 1);
+      const instance = new CardInstance(card, player);
+      instance.zone = 'Hand';
+      player.hand.push(instance);
+    }
+    this.shuffleDeck(player);
+  }
+
   private opponentSacrificesCreature(player: Player): void {
     const victim = player.battleZone.reduce<CardInstance | null>((weakest, candidate) =>
       weakest === null || this.currentPower(candidate) < this.currentPower(weakest)
@@ -1698,6 +2673,26 @@ export class DuelGame {
     for (const instance of player.hand.splice(0)) {
       instance.zone = 'Graveyard';
       player.graveyard.push(instance);
+    }
+  }
+
+  private resolvePendingTapTurnEffects(): void {
+    for (const effect of this.pendingTurnEffects) {
+      if (effect.kind === 'UntapCivilization') {
+        for (const creature of effect.owner.battleZone) {
+          if (this.civilizationMatches(creature.card.civilization, effect.civilization)) {
+            creature.untap();
+          }
+        }
+      } else if (effect.kind === 'UntapRace') {
+        for (const player of [effect.owner, this.opponentOf(effect.owner)]) {
+          for (const creature of player.battleZone) {
+            if (creature.card.race.toLowerCase() === effect.race.toLowerCase()) {
+              creature.untap();
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1855,6 +2850,7 @@ export class DuelGame {
   }
 
   private ensureTurnPhase(required: GamePhase): void {
+    this.ensureScryWindowClosed();
     if (this.attackDecisionWindowActive) {
       throw new RuleViolationError('Resolve or decline the pending attack choice before taking another action.');
     }
@@ -1864,6 +2860,12 @@ export class DuelGame {
       );
     }
     this.ensureGameIsRunning();
+  }
+
+  private ensureScryWindowClosed(): void {
+    if (this.scryWindowActive) {
+      throw new RuleViolationError('Resolve the pending deck-order decision before taking another action.');
+    }
   }
 
   private ensureGameIsRunning(): void {

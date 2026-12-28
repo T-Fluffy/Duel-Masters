@@ -4,10 +4,16 @@ import { Pool, PoolClient, QueryResultRow } from 'pg';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+// Session-scoped lock: the current MatchService stores authoritative rooms and
+// socket ownership in process memory, so only one instance may serve a database.
+// Keep this key distinct from migration and catalog-seeding transaction locks.
+const matchInstanceLockId = '844572530010003';
+
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(DatabaseService.name);
   private readonly pool: Pool;
+  private matchInstanceLease: PoolClient | null = null;
 
   constructor(config: ConfigService) {
     const connectionString = config.get<string>('DATABASE_URL');
@@ -27,7 +33,55 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    await this.releaseMatchInstanceLease();
     await this.pool.end();
+  }
+
+  /**
+   * Prevents two NestJS processes sharing one database from independently
+   * accepting seats for matches whose rooms are held in process-local memory.
+   * The dedicated session keeps PostgreSQL's advisory lock alive for this
+   * process lifetime; PostgreSQL releases it if the process or connection dies.
+   */
+  async acquireMatchInstanceLease(): Promise<void> {
+    if (this.matchInstanceLease !== null) {
+      return;
+    }
+
+    const client = await this.pool.connect();
+    try {
+      const result = await client.query<{ acquired: boolean }>(
+        'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
+        [matchInstanceLockId],
+      );
+      if (result.rows[0]?.acquired !== true) {
+        throw new Error(
+          'Another NestJS instance already owns matches for this database. '
+          + 'Run one match-serving instance until shared room coordination is configured.',
+        );
+      }
+      this.matchInstanceLease = client;
+    } catch (error) {
+      client.release();
+      throw error;
+    }
+  }
+
+  private async releaseMatchInstanceLease(): Promise<void> {
+    const client = this.matchInstanceLease;
+    this.matchInstanceLease = null;
+    if (client === null) {
+      return;
+    }
+
+    try {
+      await client.query(
+        'SELECT pg_advisory_unlock($1::bigint)',
+        [matchInstanceLockId],
+      );
+    } finally {
+      client.release();
+    }
   }
 
   async query<Row extends QueryResultRow>(

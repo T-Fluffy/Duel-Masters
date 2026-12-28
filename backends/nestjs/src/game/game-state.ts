@@ -1,4 +1,5 @@
 import { CardInstance, Player } from './model';
+import type { AttackDecisionKind } from './model';
 import { DuelGame } from './duel-game';
 
 export type DuelSide = 'Player1' | 'Player2';
@@ -18,9 +19,29 @@ export interface MatchCardState {
   power: number;
   race: string;
   keywords: string[];
+  crewCivilization: string;
+  hasCrew: boolean;
+  crewPayerIndices: number[];
+  attackDecisionPending: boolean;
+  attackDecisionKind: string | null;
+  attackDecisionShieldCount: number;
+  attackDecisionValue: number;
+  isEvolution: boolean;
+  evolutionOf: string;
+  hasTapAbility: boolean;
+  canUseTapAbility: boolean;
+  tapAbilityTargets: MatchTapTargetState[] | null;
+  tapAbilityRaces: string[] | null;
+  tapDecisionKind: string | null;
   isTapped: boolean;
   isSummoningSick: boolean;
   countOnly: boolean;
+}
+
+export interface MatchTapTargetState {
+  side: DuelSide;
+  index: number;
+  label: string;
 }
 
 export interface MatchPlayerState {
@@ -50,12 +71,15 @@ export interface DuelGameState {
   shieldTriggerWindowActive: boolean;
   shieldTriggerOwnerSide: DuelSide | null;
   pendingTriggerHandIndices: number[];
+  scryWindowActive: boolean;
+  scryOwnerSide: DuelSide | null;
+  scryCards: MatchCardState[];
   attackDecisionWindowActive: boolean;
   attackDecisionOwnerSide: DuelSide | null;
   attackDecisionKind: string | null;
   attackDecisionShieldCount: number;
   attackDecisionValue: number;
-  attackDecisionTargets: MatchCardState[];
+  attackDecisionTargets: MatchTapTargetState[];
   attackPending: boolean;
   attackPendingAttackerIndex: number;
   blocksAvailable: number;
@@ -78,19 +102,35 @@ export function createDuelGameState(
   const shieldTriggerOwnerSide = shieldTriggerOwner === null
     ? null
     : sideOf(game, shieldTriggerOwner);
+  const scryOwner = game.scryOwnerPlayer;
+  const scryOwnerSide = scryOwner === null ? null : sideOf(game, scryOwner);
+  const scryCards = scryOwnerSide === viewerSide
+    ? game.scryCardsInWindow.map((card, index) => cardFromCard(card, `Scry:${index}`))
+    : [];
   const attackDecision = game.pendingAttackDecision;
   const attackDecisionSource = game.attackDecisionSource;
   const attackDecisionOwnerSide = attackDecisionSource === null
     ? null
     : sideOf(game, attackDecisionSource.owner);
   const attackDecisionTargets = attackDecisionOwnerSide === viewerSide
-    ? game.attackDecisionTargets.map((instance, index) =>
-      cardFromInstance(instance, `${sideOf(game, instance.owner)}:T:${index}`))
+    ? game.attackDecisionTargets.flatMap((instance) => {
+      const location = locateTarget(instance, game);
+      if (location === null) {
+        return [];
+      }
+      return [{
+        side: sideOf(game, location.owner),
+        index: location.index,
+        label: tapTargetLabel(location.owner === game.activePlayer, instance),
+      }];
+    })
     : [];
   const isViewerTurn = activeSide === viewerSide;
-  const hasPendingChoice = game.shieldTriggerWindowActive || game.attackDecisionWindowActive;
+  const hasPendingChoice = game.shieldTriggerWindowActive
+    || game.attackDecisionWindowActive
+    || game.scryWindowActive;
 
-  return {
+  const state: DuelGameState = {
     matchCode,
     yourSide: viewerSide,
     activeSide,
@@ -117,9 +157,12 @@ export function createDuelGameState(
     pendingTriggerHandIndices: shieldTriggerOwnerSide === viewerSide
       ? game.pendingTriggerHandIndices
       : [],
+    scryWindowActive: game.scryWindowActive,
+    scryOwnerSide,
+    scryCards,
     attackDecisionWindowActive: game.attackDecisionWindowActive,
     attackDecisionOwnerSide,
-    attackDecisionKind: attackDecision,
+    attackDecisionKind: attackDecision === null ? null : decisionKindForClient(attackDecision),
     attackDecisionShieldCount: game.attackDecisionWindowActive
       ? game.attackDecisionShieldCount
       : 0,
@@ -135,6 +178,9 @@ export function createDuelGameState(
       playerState(game.player2, 'Player2', viewerSide),
     ],
   };
+  annotateBattleZoneAbilities(game, state, viewerSide);
+  annotateAttackDecisionSource(game, state);
+  return state;
 }
 
 function playerState(
@@ -163,18 +209,41 @@ function playerState(
 }
 
 function cardFromInstance(instance: CardInstance, instanceId: string): MatchCardState {
+  return cardFromCard(instance.card, instanceId, instance.isTapped, instance.isSummoningSick);
+}
+
+function cardFromCard(
+  card: CardInstance['card'],
+  instanceId: string,
+  isTapped = false,
+  isSummoningSick = false,
+): MatchCardState {
   return {
     instanceId,
-    cardId: instance.card.id,
-    name: instance.card.name,
-    civilization: instance.card.civilization,
-    cardType: instance.card.cardType,
-    manaCost: instance.card.manaCost,
-    power: instance.card.power,
-    race: instance.card.race,
-    keywords: [...instance.card.keywords].sort(),
-    isTapped: instance.isTapped,
-    isSummoningSick: instance.isSummoningSick,
+    cardId: card.id,
+    name: card.name,
+    civilization: card.civilization,
+    cardType: card.cardType,
+    manaCost: card.manaCost,
+    power: card.power,
+    race: card.race,
+    keywords: [...card.keywords].sort(),
+    crewCivilization: card.crewCivilization ?? '',
+    hasCrew: false,
+    crewPayerIndices: [],
+    attackDecisionPending: false,
+    attackDecisionKind: null,
+    attackDecisionShieldCount: 0,
+    attackDecisionValue: 0,
+    isEvolution: card.isEvolution,
+    evolutionOf: card.evolutionOf,
+    hasTapAbility: false,
+    canUseTapAbility: false,
+    tapAbilityTargets: null,
+    tapAbilityRaces: null,
+    tapDecisionKind: null,
+    isTapped,
+    isSummoningSick,
     countOnly: false,
   };
 }
@@ -190,10 +259,174 @@ function faceDownCard(instanceId: string): MatchCardState {
     power: 0,
     race: '',
     keywords: [],
+    crewCivilization: '',
+    hasCrew: false,
+    crewPayerIndices: [],
+    attackDecisionPending: false,
+    attackDecisionKind: null,
+    attackDecisionShieldCount: 0,
+    attackDecisionValue: 0,
+    isEvolution: false,
+    evolutionOf: '',
+    hasTapAbility: false,
+    canUseTapAbility: false,
+    tapAbilityTargets: null,
+    tapAbilityRaces: null,
+    tapDecisionKind: null,
     isTapped: false,
     isSummoningSick: false,
     countOnly: true,
   };
+}
+
+function annotateBattleZoneAbilities(
+  game: DuelGame,
+  state: DuelGameState,
+  viewerSide: DuelSide,
+): void {
+  const active = game.activePlayer;
+  if (state.yourSide !== viewerSide || state.activeSide !== viewerSide
+    || state.phase !== 'Main' || game.isGameOver || game.hasCreatureAttackedThisTurn
+    || game.shieldTriggerWindowActive || game.scryWindowActive) {
+    return;
+  }
+  const activeState = state.players.find((player) => player.side === viewerSide);
+  if (activeState === undefined) {
+    return;
+  }
+  for (let index = 0; index < active.battleZone.length; index += 1) {
+    const creature = active.battleZone[index];
+    const cardState = activeState.battleZone[index];
+    if (cardState === undefined) {
+      continue;
+    }
+    cardState.hasTapAbility = creature.card.hasTapAbility;
+    const legalToUse = game.canUseTapAbility(active, index);
+    cardState.canUseTapAbility = legalToUse;
+    if (legalToUse) {
+      const targeted = creature.card.tapAbilities.find((effect) => effect.target !== 'None');
+      if (targeted !== undefined) {
+        const targets = game.tapAbilityTargetPool(active, targeted).flatMap((target) => {
+          const location = locateTarget(target, game);
+          if (location === null) {
+            return [];
+          }
+          return [{
+            side: sideOf(game, location.owner),
+            index: location.index,
+            label: tapTargetLabel(location.owner === active, target),
+          }];
+        });
+        if (targets.length > 0) {
+          cardState.tapAbilityTargets = targets;
+        }
+      }
+      const requiresRace = creature.card.tapAbilities.some((effect) =>
+        effect.target === 'None'
+        && [
+          'Tap_ChooseRaceUntapEot',
+          'Tap_ChooseRaceGrantSlayerEot',
+          'Tap_ChooseRaceToHandEot',
+          'Tap_ChooseRaceMustAttackPowerAttackerEot',
+          'Tap_ChooseRaceUnblockableByPowerEot',
+        ].includes(effect.id));
+      if (requiresRace) {
+        cardState.tapAbilityRaces = legalRaceChoices(game);
+      }
+      if (creature.card.tapAbilities.some((effect) =>
+        effect.id === 'Tap_ChooseShieldLook' && effect.target === 'None')) {
+        cardState.tapDecisionKind = 'shield';
+      } else if (creature.card.tapAbilities.some((effect) =>
+        effect.id === 'Tap_ScryTopCards' && effect.target === 'None')) {
+        cardState.tapDecisionKind = 'scry';
+      }
+    }
+  }
+
+  for (let abilityIndex = 0; abilityIndex < active.battleZone.length; abilityIndex += 1) {
+    const holder = active.battleZone[abilityIndex];
+    if (!holder.card.hasCrew) {
+      continue;
+    }
+    if (holder.card.tapAbilities.some((effect) =>
+      effect.id === 'Tap_ChooseShieldLook' || effect.id === 'Tap_ScryTopCards')) {
+      continue;
+    }
+    const payers: number[] = [];
+    for (let payerIndex = 0; payerIndex < active.battleZone.length; payerIndex += 1) {
+      if (game.canUseCrewAbility(active, abilityIndex, payerIndex)) {
+        payers.push(payerIndex);
+      }
+    }
+    const holderState = activeState.battleZone[abilityIndex];
+    if (holderState !== undefined && payers.length > 0) {
+      holderState.hasCrew = true;
+      holderState.crewPayerIndices = payers;
+    }
+  }
+}
+
+function annotateAttackDecisionSource(game: DuelGame, state: DuelGameState): void {
+  const source = game.attackDecisionSource;
+  if (source === null || source.owner === null
+    || state.attackDecisionOwnerSide !== state.yourSide) {
+    return;
+  }
+  const owner = state.players.find((player) => player.side === sideOf(game, source.owner));
+  const index = source.owner.battleZone.indexOf(source);
+  const cardState = owner?.battleZone[index];
+  if (cardState === undefined) {
+    return;
+  }
+  cardState.attackDecisionPending = true;
+  cardState.attackDecisionKind = state.attackDecisionKind;
+  cardState.attackDecisionShieldCount = state.attackDecisionShieldCount;
+  cardState.attackDecisionValue = state.attackDecisionValue;
+}
+
+function legalRaceChoices(game: DuelGame): string[] {
+  return [...new Set(
+    [game.player1, game.player2]
+      .flatMap((player) => player.battleZone)
+      .map((creature) => creature.card.race.trim())
+      .filter((race) => race.length > 0),
+  )].sort((left, right) => left.localeCompare(right, undefined, { sensitivity: 'base' }));
+}
+
+function locateTarget(
+  instance: CardInstance,
+  game: DuelGame,
+): { owner: Player; index: number } | null {
+  const players = [game.activePlayer, game.opponent];
+  for (const owner of players) {
+    for (const zone of [owner.battleZone, owner.manaZone, owner.graveyard]) {
+      const index = zone.indexOf(instance);
+      if (index >= 0) {
+        return { owner, index };
+      }
+    }
+  }
+  return null;
+}
+
+function tapTargetLabel(own: boolean, instance: CardInstance): string {
+  const ownerWord = own ? 'Your' : 'Their';
+  return instance.card.isCreature
+    ? `${ownerWord} creature - ${instance.card.name} (${instance.card.power} power)`
+    : `${ownerWord} card - ${instance.card.name}`;
+}
+
+function decisionKindForClient(kind: AttackDecisionKind): string {
+  switch (kind) {
+    case 'LookAtShields':
+      return 'lookAtShields';
+    case 'SearchToHand':
+      return 'searchToHand';
+    case 'DestroyCreature':
+      return 'destroyCreature';
+    case 'DestroyPowerAtMost':
+      return 'destroyPowerAtMost';
+  }
 }
 
 function sideOf(game: DuelGame, player: Player | null): DuelSide {

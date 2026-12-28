@@ -18,9 +18,22 @@ export interface DuelGameSnapshot {
   randomState: SnapshotRandomState;
   pendingShieldTriggerIds: string[];
   shieldTriggerOwnerIndex: number | null;
+  scryOwnerIndex?: number | null;
+  scryCardKeys?: string[];
+  pendingTurnEffects?: SnapshotPendingTurnEffect[];
+  pendingDestroyAfterBattleIds?: string[];
+  pendingDestroyAtEndOfTurnIds?: string[];
+  pendingMustAttackRaces?: string[];
   attackDecision: SnapshotAttackDecision | null;
   attackContinuation: SnapshotAttackContinuation | null;
 }
+
+export type SnapshotPendingTurnEffect =
+  | { kind: 'UntapCivilization'; ownerIndex: number; civilization: string }
+  | { kind: 'UntapRace'; ownerIndex: number; race: string }
+  | { kind: 'ReturnRaceToHand'; ownerIndex: number; race: string }
+  | { kind: 'UnblockableRaceByPower'; ownerIndex: number; race: string; power: number }
+  | { kind: 'BlockBreaksShield'; ownerIndex: number; civilization: string };
 
 export interface SnapshotCard extends CardData {
   key: string;

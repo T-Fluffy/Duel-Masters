@@ -14,7 +14,12 @@ import {
 } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import type { Server, Socket } from 'socket.io';
-import { MatchActionInput, MatchInfo, MatchService } from './match-service';
+import {
+  MatchActionInput,
+  MatchInfo,
+  MatchPrivateActionResult,
+  MatchService,
+} from './match-service';
 
 const origins = (process.env.CORS_ORIGINS ?? '')
   .split(',')
@@ -156,15 +161,18 @@ export class MatchGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async action(
     @ConnectedSocket() client: Socket,
     @MessageBody() input: unknown,
-  ): Promise<{ ok: true } | null> {
+  ): Promise<{ ok: true; privateResult?: MatchPrivateActionResult } | null> {
     return this.run(client, async () => {
       const payload = this.asObject(input);
-      const deliveries = await this.matches.performAction(
+      const result = await this.matches.performActionWithResult(
         client.id,
         payload as MatchActionInput,
       );
-      this.broadcast(deliveries);
-      return { ok: true };
+      this.broadcast(result.deliveries);
+      return {
+        ok: true,
+        ...(result.privateResult === undefined ? {} : { privateResult: result.privateResult }),
+      };
     });
   }
 

@@ -24,8 +24,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Phase 4: SignalR client transport for the networked authoritative duel. -->
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="8.0.30" />
+    <!-- SignalR remains the default .NET match transport. Socket.IO is opt-in for
+         the independent NestJS backend. -->
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="8.0.32" />
+    <PackageReference Include="SocketIOClient" Version="3.1.2" />
+    <!-- Pin the Socket.IO serializer's transitive dependency above its fixed 8.0.5 floor. -->
+    <PackageReference Include="System.Text.Json" Version="8.0.6" />
   </ItemGroup>
 
   <ItemGroup>

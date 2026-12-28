@@ -20,8 +20,8 @@ alternative backend.
 | Ranked ELO/results | ✅ | ✅ | ELO and match tests |
 | Persistent rematches | ✅ | ✅ | Match service tests |
 | Basic AI practice matches | ✅ | ✅ | Match and AI tests |
-| Godot transport integration | ✅ SignalR | ⚠️ Not integrated | End-to-end client tests pending |
-| Horizontal multi-instance coordination | Partial Redis backplane | ⚠️ In-memory only | Deployment test pending |
+| Godot transport integration | ✅ SignalR | ⚠️ Opt-in Socket.IO client implemented; isolated C# smoke passed | Separate Godot runtime selected NestJS, entered Practice vs AI, and charged mana; C# private shield-peek acknowledgement also passed. Human host/join, reconnect/rematch, and visual private-result acceptance remain pending |
+| Horizontal multi-instance coordination | Partial Redis backplane | ✅ Fail-closed single active instance; horizontal scaling unsupported | Isolated two-replica test: second process refused startup; successor acquired the lease after shutdown |
 
 ## Match action contract
 
@@ -31,44 +31,64 @@ The NestJS match service implements the following action types:
 - `BlockAttack`
 - `PassBlock`
 - `PlayShieldTrigger`
+- `PlayShieldTriggerTargeted`
 - `DeclineShieldTriggers`
 - `StartTurn`
 - `Draw`
 - `PlayMana`
+- `ActivateTapAbility` / `ActivateTapAbilityTargeted` (`Tap_Draw`,
+  `Tap_ChargeMana`, `Tap_DiscardRandom`, `Tap_GrantUnblockableCivEot`,
+  `Tap_GrantCanAttackUntappedCivEot`, `Tap_GraveToMana`, `Tap_HandToMana`,
+  `Tap_ManaToGrave`, `Tap_OpponentDestroysOwnCreature`,
+  `Tap_DeckSearchCreatureToHand`, `Tap_DeckSearchDragonSummonEotDestroy`,
+  `Tap_ReturnSpellFromManaToHand`, `Tap_ReturnCreatureFromManaToHand`,
+  `Tap_ReturnManaCardToHand`, `Tap_ReturnGraveCreatureToHand`,
+  `Tap_AddOwnCreatureToShields`, `Tap_BoostPowerEot`,
+  `Tap_UntapOwnCivEot`, `Tap_ChooseRaceUntapEot`, `Tap_ChooseRaceToHandEot`,
+  `Tap_GrantOwnCivPowerDoubleBreakerDestroyEot`, `Tap_ChooseRaceMustAttackPowerAttackerEot`,
+  `Tap_ChooseRaceUnblockableByPowerEot`,
+  `Tap_BlockBreaksShieldEot`,
+  `Tap_DestroyBlocker`, `Tap_DestroyPowerAtMost`, `Tap_GrantDoubleBreakerEot`,
+  `Tap_GrantSlayerEot`, `Tap_GrantSpeedAttackerEot`,
+  `Tap_GrantUnblockableEot`, `Tap_ReturnToHand`,
+  `Tap_TapOpponentCreature`)
+- `ActivateTapAbilityRace` (`Tap_ChooseRaceGrantSlayerEot`,
+  `Tap_ChooseRaceUntapEot`, `Tap_ChooseRaceToHandEot`,
+  `Tap_ChooseRaceMustAttackPowerAttackerEot`,
+  `Tap_ChooseRaceUnblockableByPowerEot`)
+- `ActivateTapAbilityShield` (`Tap_ChooseShieldLook`; shield face is returned
+  only in the caller's action acknowledgement)
+- `ActivateTapAbilityScry` / `SubmitScryOrder` (`Tap_ScryTopCards`)
+- `ActivateCrewAbility` / `ActivateCrewAbilityTargeted` /
+  `ActivateCrewAbilityRace` (Crew payer must be ready and match the specified
+  civilization; currently uses the supported tap-effect set above)
 - `SummonCreature`
+- `SummonCreatureTargeted`
 - `EvolveCreature`
 - `EvolveCreatureTargeted`
 - `CastSpell`
+- `CastSpellTargeted`
 - `AttackPlayer`
 - `AttackCreature`
 - `AttackDecisionAcceptLookAtShields`
 - `AttackDecisionAcceptSearchToHand`
 - `AttackDecisionAcceptDestroy`
+- `AttackDecisionAccept` / `AttackDecisionAcceptTargeted` (SignalR-compatible
+  attack-decision actions; explicit NestJS variants remain available)
 - `AttackDecisionDecline`
 - `EndMainPhase`
 - `EndTurn`
 
-The NestJS action payload can carry either the same action name as a .NET hub
-method or a Nest-specific expanded name for an attack-choice variant. Targeted
-spell/summon payloads are represented by additional fields instead of separate
-wire action types.
+The NestJS action payload uses the .NET hub action names where available, with
+`targetSide` and `targetIndex` for single-target actions and `targets` for
+multi-target spells. Attack-choice variants retain explicit NestJS action names.
 
-The following `.NET` hub actions are not yet implemented by NestJS:
+All `.NET` hub action names are now routed; rules-effect coverage remains
+incremental, and unsupported effects fail closed.
 
-- `SummonCreatureTargeted`
-- `CastSpellTargeted`
-- `PlayShieldTriggerTargeted`
-- `ActivateTapAbility`
-- `ActivateTapAbilityTargeted`
-- `ActivateTapAbilityRace`
-- `ActivateTapAbilityShield`
-- `ActivateTapAbilityScry`
-- `SubmitScryOrder`
-- `AttackDecisionAccept`
-- `AttackDecisionAcceptTargeted`
-- `ActivateCrewAbility`
-- `ActivateCrewAbilityTargeted`
-- `ActivateCrewAbilityRace`
+The two `Tap_NotModelled` catalog entries are explicit placeholders with no
+structured .NET effect definition; they remain fail-closed rather than being
+inferred from their descriptive text.
 
 ## Rules parity scenarios
 
@@ -78,12 +98,14 @@ The automated NestJS suite must continue to cover:
 2. Direct attacks, creature attacks, blockers, breakers, and battle outcomes.
 3. Shield Trigger windows and attack-choice decisions.
 4. Evolution, including matching-race validation, stack cleanup on destruction,
-   and targeted on-play effects; targeted summon/cast remain pending.
+   targeted on-play effects, and targeted summon/cast/shield-trigger actions.
 5. Tap abilities for no-target, target, race, shield, and scry behavior.
 6. Crew abilities for no-target, target, and race behavior.
 7. Cost modifiers and static/attack-time power modifiers.
 8. Draw, discard, search, return, destroy, sacrifice, and graveyard effects.
-9. Snapshot capture/restore with random state and pending decisions.
+9. Snapshot capture/restore with random state, pending decisions, and deferred
+   end-of-turn tap effects and summoned-creature destruction, including
+   temporary destruction replacement and power-capped blocking restrictions.
 10. Viewer-relative hand, shield, and private-choice redaction.
 11. Action deduplication and retry across reconnect.
 12. Ranked result creation and ELO updates.
