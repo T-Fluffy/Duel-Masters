@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Text.Json;
 using DuelMasters.Domain;
 using DuelMasters.Domain.Ai;
 using DuelMasters.Domain.Networking;
@@ -50,6 +51,28 @@ public class ShieldLookScryTapAbilityTests
         Assert.Same(s1, h.P1.Shields[0]);
         Assert.Same(s2, h.P1.Shields[1]);
         Assert.DoesNotContain(h.P1.Hand, c => c.Card == s1);
+    }
+
+    [Fact]
+    public void ShieldLook_DoesNotPutShieldFacesInEitherPlayersStateSnapshot()
+    {
+        var h = GameHarness.AtMainPhase();
+        h.ResetBoard();
+        var adomis = h.PutCreature(h.P1, ShieldLookCard());
+        var privateShield = CardFactory.Creature(1, 1000, Civilization.Light, "PrivateShieldFace");
+        var otherShield = CardFactory.Creature(1, 1000, Civilization.Fire, "OtherPrivateShieldFace");
+        h.SetShields(h.P1, privateShield);
+        h.SetShields(h.P2, otherShield);
+
+        h.Game.ActivateTapAbilityShield(h.P1.BattleZone.IndexOf(adomis), 0);
+
+        var player1View = JsonSerializer.Serialize(DuelGameState.From(h.Game, "AAAAAA", DuelSide.Player1));
+        var player2View = JsonSerializer.Serialize(DuelGameState.From(h.Game, "AAAAAA", DuelSide.Player2));
+
+        Assert.DoesNotContain(privateShield.Name, player1View, StringComparison.Ordinal);
+        Assert.DoesNotContain(otherShield.Name, player1View, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateShield.Name, player2View, StringComparison.Ordinal);
+        Assert.DoesNotContain(otherShield.Name, player2View, StringComparison.Ordinal);
     }
 
     [Fact]

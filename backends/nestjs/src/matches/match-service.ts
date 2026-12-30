@@ -1071,7 +1071,7 @@ export class MatchService {
     const winnerId = player1Won ? player1Id : player2Id;
     const updated = await client.query(
       `UPDATE player_profiles
-       SET rating = CASE WHEN user_id = $1 THEN $3 ELSE $4 END,
+       SET rating = CASE WHEN user_id = $1 THEN $3::integer ELSE $4::integer END,
            online_wins = online_wins + CASE WHEN user_id = $5 THEN 1 ELSE 0 END,
            online_losses = online_losses + CASE WHEN user_id = $5 THEN 0 ELSE 1 END,
            updated_at_utc = $6

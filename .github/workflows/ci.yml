@@ -7,6 +7,35 @@ on:
   workflow_dispatch:
 
 jobs:
+  nestjs-tests:
+    name: NestJS dependency audit + tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+          cache: npm
+          cache-dependency-path: backends/nestjs/package-lock.json
+
+      # Use only the committed lockfile. No dependency lifecycle scripts are
+      # needed by this pure TypeScript project, so don't execute package code
+      # during installation in CI.
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+        working-directory: backends/nestjs
+
+      - name: Audit locked dependencies
+        run: npm audit --audit-level=high
+        working-directory: backends/nestjs
+
+      - name: Build and test NestJS
+        run: npm test
+        working-directory: backends/nestjs
+
   domain-tests:
     name: .NET build + domain tests
     runs-on: ubuntu-latest

@@ -71,6 +71,7 @@ function createDatabase() {
       return { rows, rowCount: rows.length };
     }
     if (text.includes('UPDATE player_profiles')) {
+      assert.match(text, /THEN \$3::integer ELSE \$4::integer/);
       const [player1Id, player2Id, player1Rating, player2Rating, winnerId] = values;
       const player1 = profiles.get(player1Id);
       const player2 = profiles.get(player2Id);

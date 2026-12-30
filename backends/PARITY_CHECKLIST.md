@@ -20,7 +20,7 @@ alternative backend.
 | Ranked ELO/results | ✅ | ✅ | ELO and match tests |
 | Persistent rematches | ✅ | ✅ | Match service tests |
 | Basic AI practice matches | ✅ | ✅ | Match and AI tests |
-| Godot transport integration | ✅ SignalR (default) | ⚠️ Opt-in Socket.IO client implemented | Isolated Godot runtime selected NestJS, entered Practice vs AI, and completed a mana action. C# private shield-peek acknowledgement passed. Godot human host/join, reconnect/rematch, and visual private-result checks remain pending |
+| Godot transport integration | ✅ SignalR (default) | ⚠️ Opt-in Socket.IO client implemented | Isolated Godot runtimes selected NestJS, hosted/joined, recovered after an isolated API restart, and completed a post-recovery surrender. Both Godot clients requested a rematch and returned to turn 1. A separate two-client UI check confirmed P2's Adomis peek displayed the selected shield face only to P2; P1 continued to see five shield backs. C# private shield-peek acknowledgement passed. |
 | Match-instance safety | Partial Redis backplane; rooms remain process-local | ✅ Startup guard refuses a second process while the PostgreSQL lease is held; horizontal scaling unsupported | Isolated two-replica test: second process refused startup; successor acquired the advisory lease after shutdown |
 
 ## Match action contract
@@ -118,15 +118,16 @@ The automated NestJS suite must continue to cover:
 The NestJS backend is an independent, opt-in implementation. Its automated
 parity slice has passed the NestJS build/test suite, and the isolated two-process
 lease check passed. A separate Godot runtime also reached a NestJS Practice vs
-AI match and completed a mana action. These checks do **not** make NestJS the
-default or establish full backend parity.
+AI match and completed a mana action. Two isolated Godot runtimes subsequently
+hosted and joined a human match. In the corrected retest, both clients recovered
+after an isolated API restart; a surrender completed and both clients then
+requested a rematch, which returned them to a fresh turn-1 state. A later
+isolated two-client UI check confirmed a shield-peek face is visible only to the
+activating player's Godot client. These checks do **not** make NestJS the default
+or establish full backend parity.
 
 Remaining acceptance gates before considering NestJS a supported replacement:
 
-- Exercise human host/join in the Godot UI against NestJS.
-- Exercise disconnect/rejoin and rematch in the Godot UI.
-- Verify private shield-peek results are delivered only to the activating
-  player's Godot UI; do not expose shield faces in the opponent's snapshots.
 - Continue card-effect/rules parity and AI scenario coverage; keep unsupported
   effects fail-closed.
 - Repeat the clean-workstation Docker/API and isolated single-instance lease

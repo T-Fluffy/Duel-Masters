@@ -1091,18 +1091,33 @@ public partial class NetworkArena : Control
 		if (cardState is null || cardState.CountOnly)
 			return;
 
+		var artPath = ArtFor(cardState.CardId);
+		var texture = string.IsNullOrWhiteSpace(artPath)
+			? null
+			: ResourceLoader.Load<Texture2D>(artPath);
+		if (texture is null)
+			return;
+
 		for (var i = _overlayBox.GetChildCount() - 1; i >= 0; i--)
 			_overlayBox.GetChild(i).QueueFree();
 
 		_overlayKind = OverlayKind.Look;
 		_overlay.Visible = true;
 
-		var card = CardFor(cardState);
-		var view = new CardView(card, ArtFor(cardState.CardId));
-		view.CustomMinimumSize = new Vector2(240, 335);
-		_overlayBox.AddChild(view);
-
-		SetOverlayBoxNote("Click anywhere or press Esc to close.");
+		_overlayBox.CustomMinimumSize = Vector2.Zero;
+		var imageSize = texture.GetSize();
+		var scale = Math.Min(1f, 540f / imageSize.Y);
+		var displaySize = imageSize * scale;
+		var image = new TextureRect
+		{
+			Texture = texture,
+			CustomMinimumSize = displaySize,
+			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+			MouseFilter = Control.MouseFilterEnum.Ignore,
+		};
+		image.Size = displaySize;
+		_overlayBox.AddChild(image);
 	}
 
 	private bool CanBlockWith(CardState candidate)
@@ -1618,6 +1633,9 @@ public partial class NetworkArena : Control
 				? new CardView(null, faceDown: true)
 				: new CardView(CardFor(c), ArtFor(c.CardId), artOnly: true);
 			view.SetCardSize(sw, sh);
+			// Tap animations schedule timers/tweens through the SceneTree, so parent
+			// the view before asking it to animate.
+			flow.AddChild(view);
 			var wasTapped = prevTappedFlags is not null && i < prevTappedFlags.Count && prevTappedFlags[i];
 			if (c.IsTapped != wasTapped)
 			{
@@ -1630,7 +1648,6 @@ public partial class NetworkArena : Control
 			}
 			else
 				view.SnapTapped(c.IsTapped);
-			flow.AddChild(view);
 		}
 		UpdateTitle(box, zone.Count);
 		if (prevTappedFlags is not null)

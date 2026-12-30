@@ -161,8 +161,11 @@ export class MatchGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async action(
     @ConnectedSocket() client: Socket,
     @MessageBody() input: unknown,
-  ): Promise<{ ok: true; privateResult?: MatchPrivateActionResult } | null> {
-    return this.run(client, async () => {
+  ): Promise<
+    | { ok: true; privateResult?: MatchPrivateActionResult }
+    | { ok: false; error: string }
+  > {
+    try {
       const payload = this.asObject(input);
       const result = await this.matches.performActionWithResult(
         client.id,
@@ -173,7 +176,12 @@ export class MatchGateway implements OnGatewayConnection, OnGatewayDisconnect {
         ok: true,
         ...(result.privateResult === undefined ? {} : { privateResult: result.privateResult }),
       };
-    });
+    } catch (error) {
+      // Socket.IO does not acknowledge a handler that returns null/undefined.
+      // Return an error envelope as well as emitting the legacy error event so
+      // clients finish their action request instead of retrying until timeout.
+      return { ok: false, error: this.reportError(client, error) };
+    }
   }
 
   private async authenticate(client: Socket): Promise<SocketIdentity> {
@@ -231,16 +239,21 @@ export class MatchGateway implements OnGatewayConnection, OnGatewayDisconnect {
     try {
       return await operation();
     } catch (error) {
-      const message = this.errorMessage(error);
-      if (!(error instanceof HttpException)) {
-        this.logger.error(
-          `Socket request failed for ${client.id}.`,
-          error instanceof Error ? error.stack : String(error),
-        );
-      }
-      client.emit('ReceiveActionError', message);
+      this.reportError(client, error);
       return null;
     }
+  }
+
+  private reportError(client: Socket, error: unknown): string {
+    const message = this.errorMessage(error);
+    if (!(error instanceof HttpException)) {
+      this.logger.error(
+        `Socket request failed for ${client.id}.`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+    client.emit('ReceiveActionError', message);
+    return message;
   }
 
   private errorMessage(error: unknown): string {

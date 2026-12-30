@@ -1,0 +1,39 @@
+name: duel-nest-shield-ui-test-20261229d
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: shield_ui
+      POSTGRES_PASSWORD: shield_ui_test_only
+      POSTGRES_DB: shield_ui_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shield_ui -d shield_ui_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ./nestjs
+      dockerfile: Dockerfile
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgresql://shield_ui:shield_ui_test_only@db:5432/shield_ui_test
+      JWT_KEY: "shield-ui-test-only-key-20261229-not-for-production-0123456789"
+      JWT_ISSUER: duel-masters
+      JWT_AUDIENCE: duel-masters-client
+      CARD_CATALOG_PATH: /app/cards.json
+    ports:
+      - "127.0.0.1:3305:3000"
+    volumes:
+      - ../src/resources/data/cards.json:/app/cards.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    depends_on:
+      db:
+        condition: service_healthy
