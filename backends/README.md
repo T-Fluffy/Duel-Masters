@@ -60,9 +60,12 @@ database session remaining alive. Godot offers an explicit
 NestJS Socket.IO option in the network lobby; .NET SignalR remains selected by
 default. Viewer-state annotations and action payloads are mapped for both
 transports. A separate Godot runtime selected NestJS, entered Practice vs AI,
-and completed a mana action against an isolated stack. C# client-level private
-shield-peek acknowledgement is also verified; human host/join, reconnect/rematch,
-and visual private-result acceptance against NestJS remain pending.
+and completed a mana action against an isolated stack. Further isolated checks
+covered two-client host/join, recovery after an API restart, surrender, and
+rematch. A two-client UI check also confirmed that a shield peek is shown only
+to the activating player, and the C# private shield-peek acknowledgement passed.
+These checks are documented in `PARITY_CHECKLIST.md`; full rules/card and AI
+parity remain pending.
 
 The TypeScript engine currently covers core turn flow, mana, summoning, spells,
 direct attacks, blockers, battles, basic shield triggers, targeted creature

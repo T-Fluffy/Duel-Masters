@@ -227,12 +227,13 @@ database session holds the lease; it is not horizontal room coordination. The
 isolated two-replica check confirmed that a second process refuses startup and
 a successor can acquire the lease after shutdown.
 
-Acceptance is still partial: an isolated Godot runtime selected NestJS, entered
-Practice vs AI, and completed a mana action. C# client-level private shield-peek
-acknowledgement was also checked, but Godot visual private-result behavior and
-the human host/join, reconnect, and rematch UI flows have not passed acceptance.
-The .NET backend remains the default and the only fully accepted backend; Spring
-Boot remains a scaffold. See `backends/PARITY_CHECKLIST.md` for current gates.
+Acceptance is still partial, but isolated Godot checks have covered more than
+the Practice-vs-AI smoke test: two clients hosted and joined a human match,
+recovered after an API restart, surrendered, and rematched; a separate UI check
+confirmed that a shield peek is visible only to the activating player. These
+checks do not establish full rules or AI parity. The .NET backend remains the
+default and only fully accepted backend; Spring Boot remains a scaffold. See
+`backends/PARITY_CHECKLIST.md` for the verified flows and remaining gates.
 
 ## Architecture docs
 
